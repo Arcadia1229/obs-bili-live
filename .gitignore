@@ -1,0 +1,9 @@
+build/
+release/
+*.exe
+*.obj
+*.o
+*.pdb
+*.log
+*.ini
+.tools/
