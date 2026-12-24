@@ -236,6 +236,8 @@ public:
 	~RequestQueue() { Stop(); }
 };
 
+enum class Intent { None, Start, Stop, LinkedStop };
+
 struct BiliState {
 	RequestQueue tasks;
 	WPARAM generation = 1;
@@ -275,9 +277,7 @@ struct BiliState {
 	void *editKey = nullptr;
 	void *btnToggleKey = nullptr;
 	void *btnCopyKey = nullptr;
-	void *btnApplyObs = nullptr;
-	void *linkStart = nullptr;
-	void *linkStop = nullptr;
+	void *linkStream = nullptr;
 	bool backgroundFetch = false;
 	bool syncFailed = false;
 	bool startRequested = false;
@@ -310,7 +310,13 @@ struct BiliState {
 	UiMode mode = UiMode::LoginQr;
 	bool busy = false;
 	bool keyVisible = false;
-	bool pendingStartAfterRoomInfo = false;
+	Intent intent = Intent::None;
+	bool refetch = false;
+	bool expired = false;
+	bool linkedStopRequest = false;
+	unsigned failures = 0;
+	unsigned qrFailures = 0;
+	const char *busyText = "";
 	bool hasQrImage = false;
 
 	BiliCredentials creds;
@@ -325,6 +331,29 @@ static constexpr UINT_PTR TIMER_QR_POLL = 1;
 static constexpr UINT_PTR TIMER_SYNC = 2;
 static constexpr UINT_PTR TIMER_START = 3;
 static constexpr UINT_PTR TIMER_STOP = 4;
+static constexpr UINT_PTR TIMER_MASK = 5;
+
+static UINT SyncDelay(bool visible, bool live, unsigned failures) {
+	UINT delay = visible ? 15000 : live ? 30000 : 120000;
+	while (failures && delay < 300000) {
+		delay = (std::min)(delay * 2, 300000u);
+		--failures;
+	}
+	return delay;
+}
+
+static void ScheduleSync(BiliState *st) {
+	if (!st->msgHwnd || !st->creds.IsValid()) return;
+	bool visible = st->dialog && g_qt.QWidget_isVisible(st->dialog);
+	SetTimer(st->msgHwnd, TIMER_SYNC, SyncDelay(visible, st->room.live_status == 1, st->failures), nullptr);
+}
+
+static void MaskKey(BiliState *st) {
+	if (st->msgHwnd) KillTimer(st->msgHwnd, TIMER_MASK);
+	st->keyVisible = false;
+	if (st->editKey) g_qt.QLineEdit_setEchoMode(st->editKey, QT_ECHO_PASSWORD);
+	if (st->btnToggleKey) g_qt.SetButtonText(st->btnToggleKey, "显示");
+}
 
 static void ShowSettingsDialog(bool refreshInfo);
 static void StartLoginQrAsync(BiliState *st);
@@ -335,21 +364,21 @@ static void StopLiveAsync(BiliState *st);
 static void SyncDockButton(BiliState *st) {
 	if (!st || !st->dockBtn || !g_qt.loaded) return;
 
-	if (st->startRequested || st->pendingStop || st->stopping || st->pendingStartAfterRoomInfo) {
+	if (st->startRequested || st->pendingStop || st->stopping || st->intent != Intent::None) {
 		g_qt.QWidget_setEnabled(st->dockBtn, false);
 		g_qt.SetButtonText(st->dockBtn, st->startRequested ? "正在启动 OBS 推流..." :
-			(st->pendingStartAfterRoomInfo ? "正在确认直播状态..." : "正在停止直播..."));
+			(st->intent != Intent::None ? "正在确认直播状态..." : "正在停止直播..."));
 		return;
 	}
 	if (st->busy) {
 		g_qt.QWidget_setEnabled(st->dockBtn, false);
-		g_qt.SetButtonText(st->dockBtn, (st->room.live_status == 1) ? "正在停止B站直播..." : "正在开启B站直播...");
+		g_qt.SetButtonText(st->dockBtn, st->busyText);
 		return;
 	}
 
 	g_qt.QWidget_setEnabled(st->dockBtn, true);
 	bool isLive = (st->creds.IsValid() && st->room.ok && st->room.live_status == 1);
-	g_qt.SetButtonText(st->dockBtn, isLive ? "停止B站直播" : "开始B站直播");
+	g_qt.SetButtonText(st->dockBtn, st->expired ? "登录失效，请重新扫码" : isLive ? "停止B站直播" : "开始B站直播");
 	g_qt.QAbstractButton_setChecked(st->dockBtn, isLive);
 }
 
@@ -393,16 +422,13 @@ static void RenderQrToLabel(BiliState *st, const std::string &text) {
 }
 
 static void SyncOptions(BiliState *st) {
-	if (!st->linkStart) return;
-	g_qt.QAbstractButton_setChecked(st->linkStart, st->creds.auto_start_obs_stream);
-	g_qt.QAbstractButton_setChecked(st->linkStop, st->creds.linked_stop);
+	if (st->linkStream) g_qt.QAbstractButton_setChecked(st->linkStream, st->creds.linked);
 }
 
 static void on_link_clicked(void *ud) {
 	auto *st = static_cast<BiliState *>(ud);
 	auto next = st->creds;
-	next.auto_start_obs_stream = g_qt.QAbstractButton_isChecked(st->linkStart);
-	next.linked_stop = g_qt.QAbstractButton_isChecked(st->linkStop);
+	next.linked = g_qt.QAbstractButton_isChecked(st->linkStream);
 	if (!BiliApi::SaveCredentials(next)) {
 		SyncOptions(st);
 		SetStatus(st, "联动设置保存失败，请检查配置文件权限");
@@ -488,7 +514,10 @@ static void ResetRequests(BiliState *st) {
 	++st->generation;
 	st->tasks.CancelPending();
 	st->qrLoading = st->polling = st->fetching = false;
-	st->areaListLoading = st->pendingStartAfterRoomInfo = false;
+	st->areaListLoading = st->refetch = false;
+	st->intent = Intent::None;
+	st->failures = st->qrFailures = 0;
+	st->syncFailed = false;
 	st->currentQrKey.clear();
 	st->hasQrImage = false;
 }
@@ -541,16 +570,10 @@ static void StartLiveAsync(BiliState *st) {
 		MessageBoxW(nullptr, L"OBS 正在推流，请停止推流后再开启 B 站直播。", L"B站直播", MB_ICONWARNING);
 		return;
 	}
-	if (st->fetching || !st->room.ok || st->room.room_id <= 0) {
-		st->pendingStartAfterRoomInfo = true;
-		SyncDockButton(st);
-		FetchRoomInfoAsync(st);
-		return;
-	}
-
+	st->busyText = "正在开启B站直播...";
 	st->busy = true;
 	SyncDockButton(st);
-	st->startWithObs = st->creds.auto_start_obs_stream;
+	st->startWithObs = st->creds.linked;
 	SetStatus(st, "正在开启 B 站直播...");
 
 	HWND hwnd = st->msgHwnd;
@@ -566,6 +589,7 @@ static void StartLiveAsync(BiliState *st) {
 static void StopLiveAsync(BiliState *st) {
 	if (st->busy || !st->room.ok || st->room.room_id <= 0) return;
 
+	st->busyText = "正在停止B站直播...";
 	st->busy = true;
 	SyncDockButton(st);
 	SetStatus(st, "正在停止 B 站直播...");
@@ -580,13 +604,15 @@ static void StopLiveAsync(BiliState *st) {
 }
 
 static void SaveTitleAsync(BiliState *st) {
-	if (st->busy || st->pendingStartAfterRoomInfo || !st->room.ok || !st->editTitle) return;
+	if (st->busy || st->intent != Intent::None || st->pendingStop || st->stopping || !st->room.ok || !st->editTitle) return;
 	std::string newTitle = g_qt.GetLineEditText(st->editTitle);
 	if (newTitle.empty()) {
 		SetStatus(st, "直播间标题不能为空");
 		return;
 	}
+	st->busyText = "正在保存标题...";
 	st->busy = true;
+	SyncDockButton(st);
 	if (st->btnSaveTitle) g_qt.QWidget_setEnabled(st->btnSaveTitle, false);
 	SetStatus(st, "正在保存直播间标题...");
 
@@ -603,6 +629,16 @@ static void SaveTitleAsync(BiliState *st) {
 // Qt Button Click Callbacks
 // ============================================================================
 
+static void CheckLiveState(BiliState *st, Intent intent) {
+	if (st->intent != Intent::None || st->busy || st->pendingStop || st->stopping ||
+	    st->startRequested || !st->creds.IsValid()) return;
+	st->intent = intent;
+	// A background request sent before the click cannot authorize this operation.
+	st->refetch = st->fetching;
+	SyncDockButton(st);
+	if (!st->refetch) FetchRoomInfoAsync(st);
+}
+
 static void on_dock_btn_clicked(void *ud) {
 	auto *st = static_cast<BiliState *>(ud);
 	if (!st || st->busy || st->startRequested || st->pendingStop || st->stopping) return;
@@ -611,16 +647,7 @@ static void on_dock_btn_clicked(void *ud) {
 		ShowSettingsDialog(false);
 		return;
 	}
-	if (st->room.ok && st->room.live_status == 1) {
-		if (st->creds.linked_stop && st->streamMatched && g_api.obs_frontend_streaming_active() &&
-		    MatchesService(st->rtmpAddr, st->rtmpCode)) {
-			g_api.obs_frontend_streaming_stop();
-			return;
-		}
-		StopLiveAsync(st);
-	} else {
-		StartLiveAsync(st);
-	}
+	CheckLiveState(st, st->room.ok && st->room.live_status == 1 ? Intent::Stop : Intent::Start);
 }
 
 static void on_refresh_qr_clicked(void *ud) { StartLoginQrAsync(static_cast<BiliState *>(ud)); }
@@ -630,7 +657,7 @@ static void on_face_retry_clicked(void *ud) {
 	st->mode = UiMode::Settings;
 	UpdateViewMode(st);
 	g_qt.QWidget_hide(st->dialog);
-	StartLiveAsync(st);
+	CheckLiveState(st, Intent::Start);
 }
 
 static void on_face_cancel_clicked(void *ud) {
@@ -642,6 +669,43 @@ static void on_face_cancel_clicked(void *ud) {
 
 static void on_refresh_info_clicked(void *ud) { FetchRoomInfoAsync(static_cast<BiliState *>(ud)); }
 
+static void ClearStream(BiliState *st);
+
+static void ResetAccount(BiliState *st, bool expired) {
+	ResetRequests(st);
+	st->expired = expired;
+	if (st->areaDialog) g_qt.QWidget_hide(st->areaDialog);
+	if (st->msgHwnd) {
+		KillTimer(st->msgHwnd, TIMER_SYNC);
+		KillTimer(st->msgHwnd, TIMER_START);
+		KillTimer(st->msgHwnd, TIMER_STOP);
+	}
+	st->creds = {};
+	st->room = {};
+	st->mode = UiMode::LoginQr;
+	st->busy = st->streamMatched = st->stopping = st->startRequested = st->pendingStop = false;
+	st->linkedStopRequest = false;
+	ClearStream(st);
+	if (st->editTitle) g_qt.SetLineEditText(st->editTitle, "");
+	if (st->editArea) g_qt.SetLineEditText(st->editArea, "");
+	if (st->btnSaveTitle) g_qt.QWidget_setEnabled(st->btnSaveTitle, true);
+	if (st->btnChangeArea) g_qt.QWidget_setEnabled(st->btnChangeArea, true);
+	SyncDockButton(st);
+	if (st->dialog) {
+		UpdateViewMode(st);
+		if (g_qt.QWidget_isVisible(st->dialog)) StartLoginQrAsync(st);
+		if (expired) SetStatus(st, "登录已失效，请重新扫码");
+	}
+}
+
+static bool HandleExpired(BiliState *st, int code) {
+	if (code != -101) return false;
+	bool removed = BiliApi::ClearCredentials();
+	ResetAccount(st, true);
+	if (!removed) SetStatus(st, "登录已失效，清除旧凭证失败，请检查权限");
+	return true;
+}
+
 static void on_logout_clicked(void *ud) {
 	auto *st = static_cast<BiliState *>(ud);
 	if (st->busy || st->startRequested || st->pendingStop || st->stopping) {
@@ -652,19 +716,7 @@ static void on_logout_clicked(void *ud) {
 		SetStatus(st, "无法删除登录凭证，请检查配置文件权限");
 		return;
 	}
-	if (st->areaDialog) g_qt.QWidget_hide(st->areaDialog);
-	KillTimer(st->msgHwnd, TIMER_SYNC);
-	st->creds = {};
-	st->streamMatched = st->stopping = st->startRequested = st->pendingStop = false;
-	KillTimer(st->msgHwnd, TIMER_START);
-	KillTimer(st->msgHwnd, TIMER_STOP);
-	st->room = {};
-	st->rtmpAddr.clear();
-	st->rtmpCode.clear();
-	if (st->editServer) g_qt.SetLineEditText(st->editServer, "");
-	if (st->editKey) g_qt.SetLineEditText(st->editKey, "");
-	SyncDockButton(st);
-	StartLoginQrAsync(st);
+	ResetAccount(st, false);
 }
 
 static void on_save_title_clicked(void *ud) { SaveTitleAsync(static_cast<BiliState *>(ud)); }
@@ -745,7 +797,7 @@ static void on_area_search_changed(void *ud) {
 }
 
 static void ConfirmSelectedArea(BiliState *st) {
-	if (!st || st->busy || !st->room.ok || !st->listSubArea) return;
+	if (!st || st->busy || st->intent != Intent::None || st->pendingStop || st->stopping || !st->room.ok || !st->listSubArea) return;
 	int row = g_qt.QListWidget_currentRow(st->listSubArea);
 	if (row < 0 || row >= (int)st->displayedSubAreas.size()) {
 		SetStatus(st, "请先选择一个直播分区");
@@ -755,7 +807,9 @@ static void ConfirmSelectedArea(BiliState *st) {
 	st->pendingArea = *st->displayedSubAreas[row];
 	if (st->areaDialog) g_qt.QWidget_hide(st->areaDialog);
 
+	st->busyText = "正在切换分区...";
 	st->busy = true;
+	SyncDockButton(st);
 	if (st->btnChangeArea) g_qt.QWidget_setEnabled(st->btnChangeArea, false);
 	SetStatus(st, "正在切换直播分区为 " + st->pendingArea.parent_name + " · " + st->pendingArea.name + " ...");
 
@@ -872,26 +926,22 @@ static void on_copy_key_clicked(void *ud) {
 
 static void on_toggle_key_clicked(void *ud) {
 	auto *st = static_cast<BiliState *>(ud);
-	st->keyVisible = !st->keyVisible;
-	g_qt.QLineEdit_setEchoMode(st->editKey, st->keyVisible ? QT_ECHO_NORMAL : QT_ECHO_PASSWORD);
-	g_qt.SetButtonText(st->btnToggleKey, st->keyVisible ? "隐藏" : "显示");
-}
-
-static void on_apply_obs_clicked(void *ud) {
-	auto *st = static_cast<BiliState *>(ud);
-	if (!st->rtmpAddr.empty() && !st->rtmpCode.empty()) {
-		SetStatus(st, ApplyObsRtmpSettingsOnly(st->rtmpAddr, st->rtmpCode)
-			? "已将 B 站推流地址与推流码填入 OBS 设置"
-			: "写入失败，请确认 OBS 已停止推流后重试");
-	} else {
-		SetStatus(st, "当前尚无推流码，请先点击控制面板的「开始B站直播」");
+	if (st->keyVisible) {
+		MaskKey(st);
+		return;
 	}
+	if (st->rtmpCode.empty() || !st->msgHwnd || !SetTimer(st->msgHwnd, TIMER_MASK, 10000, nullptr)) return;
+	st->keyVisible = true;
+	g_qt.QLineEdit_setEchoMode(st->editKey, QT_ECHO_NORMAL);
+	g_qt.SetButtonText(st->btnToggleKey, "隐藏");
 }
 
 static void on_close_clicked(void *ud) {
 	auto *st = static_cast<BiliState *>(ud);
+	MaskKey(st);
 	if (st->mode == UiMode::LoginQr) EndQrPolling(st);
 	if (st->dialog) g_qt.QWidget_hide(st->dialog);
+	ScheduleSync(st);
 }
 
 // ============================================================================
@@ -965,8 +1015,8 @@ static void EnsureQtDialogCreated(BiliState *st) {
 	// Card 1: 直播间信息
 	void *grpRoom = g_qt.CreateGroupBox("直播间信息", st->settingsContainer);
 	void *grpRoomLay = g_qt.CreateVBoxLayout(grpRoom);
-	g_qt.QLayout_setContentsMargins(grpRoomLay, 12, 14, 12, 12);
-	g_qt.QBoxLayout_setSpacing(grpRoomLay, 10);
+	g_qt.QLayout_setContentsMargins(grpRoomLay, 12, 10, 12, 10);
+	g_qt.QBoxLayout_setSpacing(grpRoomLay, 8);
 
 	void *roomTopRow = g_qt.CreateHBoxLayout(nullptr);
 	st->lblRoomInfo = g_qt.CreateLabel("正在获取直播间信息...", grpRoom);
@@ -1014,17 +1064,8 @@ static void EnsureQtDialogCreated(BiliState *st) {
 	// Card 2: 推流信息
 	void *grpStream = g_qt.CreateGroupBox("推流信息", st->settingsContainer);
 	void *grpStreamLay = g_qt.CreateVBoxLayout(grpStream);
-	g_qt.QLayout_setContentsMargins(grpStreamLay, 12, 14, 12, 12);
-	g_qt.QBoxLayout_setSpacing(grpStreamLay, 10);
-
-	void *links = g_qt.CreateHBoxLayout(nullptr);
-	st->linkStart = g_qt.CreateCheckBox("B 站开播后自动推流", grpStream);
-	st->linkStop = g_qt.CreateCheckBox("OBS 与 B 站联动停播", grpStream);
-	for (auto *option : {st->linkStart, st->linkStop}) {
-		g_qt.ConnectButtonClicked(option, on_link_clicked, st);
-		g_qt.QBoxLayout_addWidget(links, option, 1, 0);
-	}
-	g_qt.QBoxLayout_addLayout(grpStreamLay, links, 0);
+	g_qt.QLayout_setContentsMargins(grpStreamLay, 12, 10, 12, 10);
+	g_qt.QBoxLayout_setSpacing(grpStreamLay, 8);
 
 	void *srvRow = g_qt.CreateHBoxLayout(nullptr);
 	void *lblSrv = g_qt.CreateLabel("服务器：", grpStream);
@@ -1061,9 +1102,13 @@ static void EnsureQtDialogCreated(BiliState *st) {
 	g_qt.QBoxLayout_addWidget(keyRow, st->btnCopyKey, 0, 0);
 	g_qt.QBoxLayout_addLayout(grpStreamLay, keyRow, 0);
 
-	st->btnApplyObs = g_qt.CreatePushButton("手动将上方推流地址填入 OBS 设置", grpStream);
-	g_qt.ConnectButtonClicked(st->btnApplyObs, on_apply_obs_clicked, st);
-	g_qt.QBoxLayout_addWidget(grpStreamLay, st->btnApplyObs, 0, 0);
+	st->linkStream = g_qt.CreateCheckBox("OBS 与 B 站开播、停播联动", grpStream);
+	g_qt.ConnectButtonClicked(st->linkStream, on_link_clicked, st);
+	g_qt.QBoxLayout_addWidget(grpStreamLay, st->linkStream, 0, 0);
+
+	for (auto *widget : {st->editServer, st->editKey, st->btnCopyServer, st->btnCopyKey,
+	                     st->btnToggleKey})
+		g_qt.QWidget_setMinimumHeight(widget, 32);
 
 	g_qt.QBoxLayout_addWidget(setLay, grpStream, 0, 0);
 	g_qt.QBoxLayout_addStretch(setLay, 1);
@@ -1107,7 +1152,9 @@ static void ShowSettingsDialog(bool refreshInfo) {
 		}
 	}
 
+	MaskKey(g_st);
 	g_qt.QWidget_show(g_st->dialog);
+	ScheduleSync(g_st);
 	g_qt.QWidget_raise(g_st->dialog);
 	g_qt.QWidget_activateWindow(g_st->dialog);
 }
@@ -1123,6 +1170,7 @@ static bool SameRoom(const BiliRoomInfo &a, const BiliRoomInfo &b) {
 }
 
 static void ClearStream(BiliState *st) {
+	MaskKey(st);
 	st->rtmpAddr.clear();
 	st->rtmpCode.clear();
 	st->streamMatched = false;
@@ -1132,7 +1180,7 @@ static void ClearStream(BiliState *st) {
 
 static void StartLinkedStream(BiliState *st) {
 	if (st->startRequested || g_api.obs_frontend_streaming_active()) return;
-	if (!st->startWithObs || !st->creds.auto_start_obs_stream) {
+	if (!st->startWithObs || !st->creds.linked) {
 		SetStatus(st, "B 站已开播，请点击 OBS「开始直播」推流。");
 		return;
 	}
@@ -1146,6 +1194,8 @@ static void StartLinkedStream(BiliState *st) {
 static void StreamEvent(BiliState *st, int event) {
 	switch (event) {
 	case OBS_FRONTEND_EVENT_STREAMING_STARTING:
+		if (st->intent == Intent::LinkedStop || st->intent == Intent::Start)
+			st->intent = Intent::None;
 		st->pendingStop = st->stopping = st->streamMatched = false;
 		KillTimer(st->msgHwnd, TIMER_STOP);
 		break;
@@ -1156,7 +1206,7 @@ static void StreamEvent(BiliState *st, int event) {
 		if (st->streamMatched) SetStatus(st, "OBS 已开始向 B 站推流");
 		break;
 	case OBS_FRONTEND_EVENT_STREAMING_STOPPING:
-		st->stopping = st->creds.linked_stop && st->streamMatched &&
+		st->stopping = st->creds.linked && st->streamMatched &&
 			MatchesService(st->rtmpAddr, st->rtmpCode);
 		break;
 	case OBS_FRONTEND_EVENT_STREAMING_STOPPED:
@@ -1167,7 +1217,7 @@ static void StreamEvent(BiliState *st, int event) {
 		}
 		st->startRequested = false;
 		// A disconnect or failed start without STOPPING must never close the room.
-		if (st->stopping && st->creds.linked_stop && st->streamMatched) {
+		if (st->stopping && st->creds.linked && st->streamMatched) {
 			st->pendingStop = true;
 			SetTimer(st->msgHwnd, TIMER_STOP, 250, nullptr);
 		}
@@ -1183,6 +1233,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	switch (msg) {
 	case WM_TIMER:
 		if (!st || hwnd != st->msgHwnd) return 0;
+		if (wp == TIMER_MASK) MaskKey(st);
 		if (wp == TIMER_SYNC && st->mode == UiMode::Settings)
 			FetchRoomInfoAsync(st, true);
 		if (wp == TIMER_START && st->startRequested) {
@@ -1197,9 +1248,9 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		if (wp == TIMER_STOP && st->pendingStop && !st->busy && !st->fetching) {
 			KillTimer(hwnd, TIMER_STOP);
 			st->pendingStop = false;
-			if (st->creds.linked_stop && st->room.live_status == 1 &&
+			if (st->creds.linked && st->room.live_status == 1 &&
 			    !g_api.obs_frontend_streaming_active() && MatchesService(st->rtmpAddr, st->rtmpCode))
-				StopLiveAsync(st);
+				CheckLiveState(st, Intent::LinkedStop);
 			else
 				SyncDockButton(st);
 		}
@@ -1249,10 +1300,18 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 			EndQrPolling(st);
 			return 0;
 		}
+		if (res->code == 86090 || res->code == 86101) {
+			if (st->qrFailures) {
+				st->qrFailures = 0;
+				SetTimer(hwnd, TIMER_QR_POLL, 2000, nullptr);
+				SetStatus(st, "等待扫码…");
+			}
+		}
 		if (res->code == 0 && res->creds.IsValid()) {
 			ResetRequests(st);
 			st->creds = res->creds;
-			SetTimer(hwnd, TIMER_SYNC, 30000, nullptr);
+			st->expired = false;
+			ScheduleSync(st);
 			if (!BiliApi::SaveCredentials(st->creds))
 				MessageBoxW(hwnd, L"无法保存登录凭证，下次启动需要重新扫码。", L"B站直播", MB_ICONWARNING);
 			st->mode = UiMode::Settings;
@@ -1264,6 +1323,14 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		} else if (res->code == 86038) {
 			EndQrPolling(st);
 			SetStatus(st, "二维码已过期，请点击「刷新二维码」");
+		} else if (res->code != 86101) {
+			if (++st->qrFailures >= 3) {
+				EndQrPolling(st);
+				SetStatus(st, "扫码状态获取失败，请检查网络并刷新二维码");
+			} else {
+				SetTimer(hwnd, TIMER_QR_POLL, 4000 * st->qrFailures, nullptr);
+				SetStatus(st, "扫码状态获取失败，正在重试…");
+			}
 		}
 		return 0;
 	}
@@ -1272,24 +1339,23 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		std::unique_ptr<BiliRoomInfo> res((BiliRoomInfo *)lp);
 		if (!st || wp != st->generation) return 0;
 		st->fetching = false;
-		bool quiet = st->backgroundFetch && !st->pendingStartAfterRoomInfo;
-		if (res->ok) {
-			if (quiet && !st->syncFailed && SameRoom(st->room, *res)) return 0;
-			st->syncFailed = false;
-			bool replaceTitle = !quiet || !st->room.ok || !st->editTitle ||
-				g_qt.GetLineEditText(st->editTitle) == st->room.title;
-			if (res->room_id != st->room.room_id || res->live_status != 1)
-				ClearStream(st);
-			st->room = std::move(*res);
-			UpdateRoomInfoUI(st, replaceTitle);
-			if (!quiet) SetStatus(st, "直播间信息已就绪");
-			if (st->pendingStartAfterRoomInfo) {
-				st->pendingStartAfterRoomInfo = false;
-				SyncDockButton(st);
-				if (st->room.live_status != 1 && st->room.room_id > 0) StartLiveAsync(st);
-			}
-		} else {
-			st->pendingStartAfterRoomInfo = false;
+		const Intent intent = st->intent;
+		if (HandleExpired(st, res->code)) {
+			if (intent == Intent::LinkedStop)
+				MessageBoxW(nullptr, L"OBS 已停止推流，登录已失效。请重新登录并确认 B 站直播间是否已关闭。", L"B站直播", MB_ICONWARNING);
+			return 0;
+		}
+		if (st->refetch && intent != Intent::None && !st->pendingStop && !st->stopping && !st->startRequested) {
+			st->refetch = false;
+			FetchRoomInfoAsync(st);
+			return 0;
+		}
+		st->refetch = false;
+		st->intent = Intent::None;
+		bool quiet = st->backgroundFetch && intent == Intent::None;
+		if (!res->ok) {
+			st->failures = (std::min)(st->failures + 1, 5u);
+			ScheduleSync(st);
 			st->syncFailed = true;
 			if (!st->room.ok) {
 				st->room = *res;
@@ -1298,6 +1364,50 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 			SyncDockButton(st);
 			if (!quiet || !st->room.ok) SetStatus(st, "获取直播间信息失败：" + res->error);
 			else if (st->lblRoomInfo) g_qt.SetLabelText(st->lblRoomInfo, "同步失败，保留上次状态");
+			if (intent != Intent::None) {
+				std::string msg = intent == Intent::LinkedStop ?
+					"OBS 已停推，无法确认 B 站是否已关播，请检查直播间。" : "未能确认直播状态，本次操作已取消。";
+				MessageBoxW(nullptr, Utf8ToW(msg + "\n" + res->error).c_str(), L"B站直播", MB_ICONWARNING);
+			}
+			return 0;
+		}
+
+		const bool changedRoom = st->room.ok && st->room.room_id != res->room_id;
+		st->failures = 0;
+		if (quiet && !st->syncFailed && SameRoom(st->room, *res)) {
+			ScheduleSync(st);
+			return 0;
+		}
+		st->syncFailed = false;
+		bool replaceTitle = !st->room.ok || changedRoom || !st->editTitle ||
+			g_qt.GetLineEditText(st->editTitle) == st->room.title;
+		if (changedRoom || res->live_status != 1) ClearStream(st);
+		st->room = std::move(*res);
+		ScheduleSync(st);
+		UpdateRoomInfoUI(st, replaceTitle);
+		if (!quiet) SetStatus(st, "直播间信息已就绪");
+		if (intent == Intent::None || st->stopping || st->pendingStop) return 0;
+		if (changedRoom) {
+			SetStatus(st, "直播间已变化，请确认后重新操作");
+			return 0;
+		}
+		bool live = st->room.live_status == 1;
+		if (intent == Intent::Start) {
+			if (!live) StartLiveAsync(st);
+			else SetStatus(st, "直播间已经开播");
+		} else if (!live) {
+			SetStatus(st, "直播间已经停播");
+		} else if (intent == Intent::LinkedStop) {
+			if (st->creds.linked && !g_api.obs_frontend_streaming_active() &&
+			    MatchesService(st->rtmpAddr, st->rtmpCode)) {
+				st->linkedStopRequest = true;
+				StopLiveAsync(st);
+			}
+		} else if (st->creds.linked && st->streamMatched && g_api.obs_frontend_streaming_active() &&
+		           MatchesService(st->rtmpAddr, st->rtmpCode)) {
+			g_api.obs_frontend_streaming_stop();
+		} else {
+			StopLiveAsync(st);
 		}
 		return 0;
 	}
@@ -1306,6 +1416,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		std::unique_ptr<BiliSimpleResult> res((BiliSimpleResult *)lp);
 		if (!st || wp != st->generation) return 0;
 		st->busy = false;
+		if (HandleExpired(st, res->code)) return 0;
 		if (st->btnSaveTitle) g_qt.QWidget_setEnabled(st->btnSaveTitle, true);
 		SyncDockButton(st);
 		SetStatus(st, res->ok ? "直播间标题修改成功" : ("修改标题失败：" + res->error));
@@ -1335,6 +1446,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		std::unique_ptr<BiliSimpleResult> res((BiliSimpleResult *)lp);
 		if (!st || wp != st->generation) return 0;
 		st->busy = false;
+		if (HandleExpired(st, res->code)) return 0;
 		if (st->btnChangeArea) g_qt.QWidget_setEnabled(st->btnChangeArea, true);
 		if (res->ok) {
 			st->room.area_v2_id = st->pendingArea.id;
@@ -1353,20 +1465,23 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		std::unique_ptr<BiliStartLiveResult> res((BiliStartLiveResult *)lp);
 		if (!st || wp != st->generation) return 0;
 		st->busy = false;
+		if (HandleExpired(st, res->code)) return 0;
 
 		if (res->ok) {
+			MaskKey(st);
 			st->rtmpAddr = res->rtmp_addr;
 			st->rtmpCode = res->rtmp_code;
 			if (st->editServer) g_qt.SetLineEditText(st->editServer, st->rtmpAddr.c_str());
 			if (st->editKey) g_qt.SetLineEditText(st->editKey, st->rtmpCode.c_str());
 			st->room.live_status = 1;
+			ScheduleSync(st);
 			UpdateRoomInfoUI(st);
 
 			if (ApplyObsRtmpSettingsOnly(st->rtmpAddr, st->rtmpCode)) {
 				StartLinkedStream(st);
 			} else {
 				ShowSettingsDialog(false);
-				SetStatus(st, "B 站已开播，但 OBS 配置未应用。请确认已停止推流后手动填入。");
+				SetStatus(st, "B 站已开播，自动填入失败。请复制服务器和推流码到 OBS「设置 → 直播」。");
 			}
 			if (g_api.blog) g_api.blog(LOG_INFO, "[obs-bili-live] B站开播成功 (room_id=%lld)", (long long)st->room.room_id);
 		} else if (res->need_face_auth && !res->face_auth_qr.empty()) {
@@ -1400,9 +1515,17 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		std::unique_ptr<BiliSimpleResult> res((BiliSimpleResult *)lp);
 		if (!st || wp != st->generation) return 0;
 		st->busy = false;
+		bool linkedStop = st->linkedStopRequest;
+		st->linkedStopRequest = false;
+		if (HandleExpired(st, res->code)) {
+			if (linkedStop)
+				MessageBoxW(nullptr, L"OBS 已停止推流，登录已失效。请重新登录并确认 B 站直播间是否已关闭。", L"B站直播", MB_ICONWARNING);
+			return 0;
+		}
 
 		if (res->ok) {
 			st->room.live_status = 0;
+			ScheduleSync(st);
 			ClearStream(st);
 			UpdateRoomInfoUI(st);
 			SetStatus(st, "B 站直播已停止。");
@@ -1410,7 +1533,8 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		} else {
 			SyncDockButton(st);
 			SetStatus(st, "停止直播失败：" + res->error);
-			MessageBoxW(nullptr, Utf8ToW("停止 B 站直播失败：\n" + res->error).c_str(), L"停止B站直播", MB_OK | MB_ICONWARNING);
+			std::string warning = linkedStop ? "OBS 已停止推流，B 站可能仍在直播。请检查直播间并手动停播。" : "停止 B 站直播失败";
+			MessageBoxW(nullptr, Utf8ToW(warning + "\n" + res->error).c_str(), L"停止B站直播", MB_OK | MB_ICONWARNING);
 		}
 		return 0;
 	}
@@ -1420,6 +1544,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 static void ShutdownRequests(BiliState *st) {
 	ResetRequests(st);
+	BiliApi::BeginShutdown();
 	st->tasks.Stop();
 	BiliApi::CloseSession();
 	if (!st->msgHwnd) return;
@@ -1455,7 +1580,7 @@ static void EnsureMessagePumpCreated() {
 	g_st->msgHwnd = CreateWindowExW(0, cls, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_hInst, nullptr);
 
 	if (BiliApi::LoadCredentials(g_st->creds)) {
-		if (g_st->msgHwnd) SetTimer(g_st->msgHwnd, TIMER_SYNC, 30000, nullptr);
+		ScheduleSync(g_st);
 		g_st->mode = UiMode::Settings;
 		FetchRoomInfoAsync(g_st);
 	} else {

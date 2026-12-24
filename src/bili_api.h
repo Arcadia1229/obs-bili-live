@@ -8,8 +8,7 @@ struct BiliCredentials {
 	std::string sessdata;
 	std::string bili_jct;
 	std::string dede_userid;
-	bool auto_start_obs_stream = false;
-	bool linked_stop = false;
+	bool linked = false;
 
 	bool IsValid() const {
 		return !sessdata.empty() && !bili_jct.empty();
@@ -45,6 +44,7 @@ struct BiliRoomInfo {
 	std::string title;
 	std::string area_v2_name;
 	std::string area_v2_parent_name;
+	int code = -1;
 	std::string error;
 };
 
@@ -86,6 +86,7 @@ struct BiliAreaListResult {
 
 class BiliApi {
 public:
+	static void BeginShutdown();
 	static void CloseSession();
 	static std::string GetConfigPath();
 	static bool LoadCredentials(BiliCredentials &out);

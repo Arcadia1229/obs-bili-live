@@ -11,7 +11,7 @@ int main() {
 	assert(!BiliApi::LoadCredentials(c));
 	std::ofstream("fixture.ini") << "SESSDATA=dummy=1\nbili_jct=test123\nDedeUserID=123\nauto_start_obs_stream=1\n";
 	assert(BiliApi::LoadCredentials(c));
-	assert(c.sessdata=="dummy=1" && c.bili_jct=="test123" && !c.auto_start_obs_stream && !c.linked_stop);
+	assert(c.sessdata=="dummy=1" && c.bili_jct=="test123" && !c.linked);
 	{
 		std::ifstream f("fixture.ini",std::ios::binary);
 		std::string bytes((std::istreambuf_iterator<char>(f)), {});
@@ -21,7 +21,18 @@ int main() {
 	std::ofstream("fixture.ini") << "bad";
 	assert(!BiliApi::LoadCredentials(c) && !c.IsValid());
 	assert(BiliApi::ClearCredentials());
-	puts("DPAPI migration, round trip, corruption and deletion OK");
+	for (int options = 0; options < 4; ++options) {
+		std::ofstream("fixture.ini") << "SESSDATA=fake\nbili_jct=fake\nlinked_start=" << (options & 1)
+		                             << "\nlinked_stop=" << (options >> 1) << "\n";
+		assert(BiliApi::LoadCredentials(c) && c.linked == (options == 3));
+		assert(BiliApi::ClearCredentials());
+	}
+	puts("DPAPI round trip and all four old linkage combinations OK");
+	assert(SyncDelay(true, false, 0) == 15000);
+	assert(SyncDelay(false, true, 0) == 30000);
+	assert(SyncDelay(false, false, 0) == 120000);
+	assert(SyncDelay(false, true, 1) == 60000);
+	assert(SyncDelay(false, false, 4) == 300000);
 	BiliState state;
 	g_st=&state;
 	std::atomic<int> next{0};
@@ -66,7 +77,7 @@ int main() {
 	state.rtmpCode = "key";
 	StartLinkedStream(&state);
 	assert(!starts);
-	state.startWithObs = state.creds.auto_start_obs_stream = true;
+	state.startWithObs = state.creds.linked = true;
 	StartLinkedStream(&state);
 	StartLinkedStream(&state);
 	assert(starts == 1);
@@ -75,10 +86,11 @@ int main() {
 		on_frontend_event(e, nullptr);
 	};
 	event(OBS_FRONTEND_EVENT_STREAMING_STARTED);
+	state.creds.linked = false;
 	event(OBS_FRONTEND_EVENT_STREAMING_STOPPING);
 	event(OBS_FRONTEND_EVENT_STREAMING_STOPPED);
 	assert(!state.pendingStop);
-	state.creds.linked_stop = true;
+	state.creds.linked = true;
 	event(OBS_FRONTEND_EVENT_STREAMING_STARTED);
 	event(OBS_FRONTEND_EVENT_STREAMING_STOPPED);
 	assert(!state.pendingStop);
@@ -89,14 +101,39 @@ int main() {
 	assert(!state.pendingStop);
 	sameService = true;
 	event(OBS_FRONTEND_EVENT_STREAMING_STARTED);
+	auto finishCheck = [&] {
+		assert(state.fetching);
+		state.tasks.CancelPending();
+		MsgWndProc(state.msgHwnd, WM_BILI_ROOM_INFO_DONE, state.generation, (LPARAM)new BiliRoomInfo(state.room));
+	};
+	FetchRoomInfoAsync(&state, true);
 	on_dock_btn_clicked(&state);
+	assert(stops == 0 && state.refetch);
+	finishCheck();
+	assert(stops == 0 && state.intent == Intent::Stop);
+	finishCheck();
 	assert(stops == 1);
 	event(OBS_FRONTEND_EVENT_STREAMING_STOPPING);
 	event(OBS_FRONTEND_EVENT_STREAMING_STOPPED);
 	assert(state.pendingStop);
 	MsgWndProc(state.msgHwnd, WM_TIMER, TIMER_STOP, 0);
+	assert(state.intent == Intent::LinkedStop);
+	finishCheck();
 	assert(state.busy && !state.pendingStop);
 	state.tasks.CancelPending();
+	state.busy = false;
+	state.room.live_status = 0;
+	on_dock_btn_clicked(&state);
+	assert(state.intent == Intent::Start && state.fetching);
+	state.room.live_status = 1;
+	finishCheck();
+	assert(!state.busy && starts == 1 && stops == 1);
+	assert(!HandleExpired(&state, -1) && state.creds.IsValid());
+	auto *expired = new BiliRoomInfo;
+	expired->code = -101;
+	MsgWndProc(state.msgHwnd, WM_BILI_ROOM_INFO_DONE, state.generation, (LPARAM)expired);
+	assert(!state.creds.IsValid() && state.expired && state.rtmpCode.empty());
+	puts("Adaptive sync, preflight and login expiry OK");
 	unblock.set_value();
 	ShutdownRequests(&state);
 	ShutdownRequests(&state);

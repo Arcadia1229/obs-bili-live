@@ -43,13 +43,12 @@ int main(int argc, char **argv) {
 	state.mode = UiMode::Settings;
 	state.creds = {"fake", "test", "42"};
 	UpdateViewMode(&state);
-	g_qt.QAbstractButton_click(state.linkStart);
-	assert(state.creds.auto_start_obs_stream && !state.creds.linked_stop);
-	g_qt.QAbstractButton_click(state.linkStop);
-	BiliCredentials stored;
-	assert(BiliApi::LoadCredentials(stored) && stored.auto_start_obs_stream && stored.linked_stop);
-	g_qt.QAbstractButton_click(state.linkStart);
-	assert(!state.creds.auto_start_obs_stream && state.creds.linked_stop);
+	for (bool enabled : {true, false}) {
+		g_qt.QAbstractButton_click(state.linkStream);
+		assert(state.creds.linked == enabled);
+		BiliCredentials stored;
+		assert(BiliApi::LoadCredentials(stored) && stored.linked == enabled);
+	}
 	assert(BiliApi::ClearCredentials());
 	g_api.obs_frontend_streaming_active = [] { return false; };
 	state.room.ok = true;
@@ -66,7 +65,7 @@ int main(int argc, char **argv) {
 	assert(state.room.live_status == 1 && state.room.ok && state.syncFailed);
 	MsgWndProc(nullptr, WM_BILI_ROOM_INFO_DONE, state.generation, (LPARAM)new BiliRoomInfo(state.room));
 	assert(!state.syncFailed && g_qt.GetLineEditText(state.editTitle) == "draft");
-	puts("Independent controls, persistence, sync and draft preservation OK");
+	puts("Unified switch, persistence, sync and draft preservation OK");
 	if (getenv("BILI_BENCH")) {
 		LARGE_INTEGER freq, begin, end;
 		QueryPerformanceFrequency(&freq);
@@ -88,6 +87,7 @@ int main(int argc, char **argv) {
 		int w = width(img), h = height(img);
 		printf("%dx%d\n", w, h);
 		assert(w > 0 && h > 0);
+		if (widget == state.editKey || widget == state.editServer) assert(h >= 32);
 		if (widget == state.dialog) {
 			bool settings = state.mode == UiMode::Settings;
 			assert(w == (settings ? 520 : 380) && h == (settings ? 450 : 400));
@@ -108,6 +108,9 @@ int main(int argc, char **argv) {
 		state.mode = UiMode::Settings;
 		UpdateViewMode(&state);
 		checkFixedSize();
+		capture(state.editKey);
+		capture(state.editServer);
+		capture(state.linkStream);
 		state.mode = mode;
 		UpdateViewMode(&state);
 		RenderQrToLabel(&state, "https://example.org/test-login");
@@ -119,11 +122,30 @@ int main(int argc, char **argv) {
 		assert(before == capture(state.lblQrImage));
 	}
 	state.mode = UiMode::LoginQr;
+	state.msgHwnd = CreateWindowW(L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+	assert(state.msgHwnd);
+	state.rtmpCode = "test-only";
+	on_toggle_key_clicked(&state);
+	assert(state.keyVisible);
+	MsgWndProc(state.msgHwnd, WM_TIMER, TIMER_MASK, 0);
+	assert(!state.keyVisible);
+	on_toggle_key_clicked(&state);
+	state.mode = UiMode::Settings;
+	on_close_clicked(&state);
+	assert(!state.keyVisible);
+	g_qt.QWidget_show(state.dialog);
+	state.mode = UiMode::LoginQr;
+	state.currentQrKey = "retry";
+	for (int i = 0; i < 3; ++i) {
+		MsgWndProc(state.msgHwnd, WM_BILI_QR_POLL_DONE, state.generation, (LPARAM)new BiliQrPollResult);
+		assert(state.currentQrKey.empty() == (i == 2));
+	}
+	puts("Key auto-mask, close and QR retry limit OK");
 	state.currentQrKey = "hidden";
 	g_qt.QWidget_hide(state.dialog);
-	MsgWndProc(nullptr, WM_TIMER, TIMER_QR_POLL, 0);
+	MsgWndProc(state.msgHwnd, WM_TIMER, TIMER_QR_POLL, 0);
 	assert(state.currentQrKey.empty() && !state.polling && !state.hasQrImage);
 	puts("Hidden QR polling stopped OK");
-	state.tasks.Stop();
+	ShutdownRequests(&state);
 	puts("QR repaint OK");
 }

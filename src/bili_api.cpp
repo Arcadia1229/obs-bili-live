@@ -6,6 +6,7 @@
 #include <wincrypt.h>
 #include <shlobj.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -82,6 +83,7 @@ struct HttpResponse {
 
 // Accessed by the serialized request queue. Shutdown waits for its last callback.
 HINTERNET session = nullptr;
+std::atomic<bool> shuttingDown{false};
 
 HttpResponse HttpRequest(
 	const std::wstring &method,
@@ -93,6 +95,10 @@ HttpResponse HttpRequest(
 	bool collectCookies = false)
 {
 	HttpResponse res;
+	if (shuttingDown) {
+		res.error = "请求已取消";
+		return res;
+	}
 
 	if (!session) {
 		session = WinHttpOpen(
@@ -106,7 +112,7 @@ HttpResponse HttpRequest(
 			return res;
 		}
 
-		WinHttpSetTimeouts(session, 8000, 8000, 10000, 15000);
+		WinHttpSetTimeouts(session, 3500, 4000, 5000, 7000);
 	}
 
 	HINTERNET hConnect = WinHttpConnect(session, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
@@ -142,7 +148,7 @@ HttpResponse HttpRequest(
 		headers += L"Content-Type: " + content_type + L"\r\n";
 	}
 
-	BOOL sent = WinHttpSendRequest(
+	BOOL sent = !shuttingDown && WinHttpSendRequest(
 		hRequest,
 		headers.c_str(), (DWORD)headers.size(),
 		post_body.empty() ? WINHTTP_NO_REQUEST_DATA : (LPVOID)post_body.data(),
@@ -150,7 +156,7 @@ HttpResponse HttpRequest(
 		(DWORD)post_body.size(),
 		0);
 
-	if (!sent || !WinHttpReceiveResponse(hRequest, nullptr)) {
+	if (!sent || shuttingDown || !WinHttpReceiveResponse(hRequest, nullptr)) {
 		res.error = "网络请求失败 (错误码: " + std::to_string(GetLastError()) + ")";
 		WinHttpCloseHandle(hRequest);
 		WinHttpCloseHandle(hConnect);
@@ -180,7 +186,7 @@ HttpResponse HttpRequest(
 	char buffer[16384];
 	DWORD readBytes = 0;
 	while (true) {
-		if (!WinHttpReadData(hRequest, buffer, sizeof(buffer), &readBytes)) {
+		if (shuttingDown || !WinHttpReadData(hRequest, buffer, sizeof(buffer), &readBytes)) {
 			res.error = "读取响应失败";
 			break;
 		}
@@ -384,27 +390,40 @@ std::string ExtractCookieValue(const std::vector<std::string> &set_cookies, cons
 }
 
 // Exact port of signParams() from 开播油猴插件.txt
-bool BuildSignedBody(const BiliCredentials &creds, std::map<std::string, std::string> params, std::string &outBody, std::string &outErr) {
+bool BuildSignedBody(const BiliCredentials &creds, std::map<std::string, std::string> params, std::string &outBody, std::string &outErr, int &code) {
 	static const char *APP_KEY = "aae92bc66f3edfab";
 	static const char *APP_SECRET = "af125a0d5279fd576c1b4418a3e8276d";
 
-	HttpResponse verResp = HttpRequest(
-		L"GET",
-		L"api.live.bilibili.com",
-		L"/xlive/app-blink/v1/liveVersionInfo/getHomePageLiveVersion?system_version=2",
-		creds.ToCookieHeader());
-	if (!verResp.ok) {
-		outErr = "获取直播姬版本号失败: " + verResp.error;
-		return false;
+	// Only the serialized network queue accesses this non-account-specific value.
+	static std::string buildStr;
+	static ULONGLONG expires = 0;
+	if (GetTickCount64() >= expires) {
+		HttpResponse verResp = HttpRequest(
+			L"GET",
+			L"api.live.bilibili.com",
+			L"/xlive/app-blink/v1/liveVersionInfo/getHomePageLiveVersion?system_version=2",
+			creds.ToCookieHeader());
+		if (!verResp.ok) {
+			if (verResp.status == 401) code = -101;
+			outErr = "获取直播姬版本号失败: " + verResp.error;
+			return false;
+		}
+		JsonVal verJson;
+		if (!ParseJson(verResp.body, verJson) || verJson["code"].type != JsonVal::Int || verJson["code"].i != 0) {
+			if (verJson["code"].i == -101) code = -101;
+			outErr = "解析直播姬版本号失败";
+			return false;
+		}
+		std::string candidate = (verJson["data"]["build"].type == JsonVal::String)
+			? verJson["data"]["build"].s
+			: std::to_string(verJson["data"]["build"].i);
+		if (candidate.empty() || candidate == "0" || candidate.find_first_not_of("0123456789") != std::string::npos) {
+			outErr = "直播姬版本号无效";
+			return false;
+		}
+		buildStr = std::move(candidate);
+		expires = GetTickCount64() + 6ULL * 60 * 60 * 1000;
 	}
-	JsonVal verJson;
-	if (!ParseJson(verResp.body, verJson) || verJson["code"].i != 0) {
-		outErr = "解析直播姬版本号失败";
-		return false;
-	}
-	std::string buildStr = (verJson["data"]["build"].type == JsonVal::String)
-		? verJson["data"]["build"].s
-		: std::to_string(verJson["data"]["build"].i);
 
 	params["ts"] = std::to_string((int64_t)time(nullptr));
 	params["platform"] = "pc_link";
@@ -430,6 +449,10 @@ bool BuildSignedBody(const BiliCredentials &creds, std::map<std::string, std::st
 // ============================================================================
 // BiliApi public methods
 // ============================================================================
+
+void BiliApi::BeginShutdown() {
+	shuttingDown = true;
+}
 
 void BiliApi::CloseSession() {
 	if (session) WinHttpCloseHandle(session);
@@ -471,6 +494,7 @@ bool BiliApi::LoadCredentials(BiliCredentials &out) {
 	}
 
 	BiliCredentials creds;
+	bool start = false, stop = false;
 	std::istringstream lines(data);
 	std::string line;
 	while (std::getline(lines, line)) {
@@ -482,10 +506,12 @@ bool BiliApi::LoadCredentials(BiliCredentials &out) {
 		else if (k == "bili_jct") creds.bili_jct = v;
 		else if (k == "DedeUserID") creds.dede_userid = v;
 		// Old builds wrote auto_start_obs_stream=1 without asking the user.
-		else if (k == "linked_start") creds.auto_start_obs_stream = (v == "1");
-		else if (k == "linked_stop") creds.linked_stop = (v == "1");
+		else if (k == "linked_start") start = (v == "1");
+		else if (k == "linked_stop") stop = (v == "1");
 	}
 	if (!creds.IsValid()) return false;
+	// Never opt users into an action they previously disabled.
+	creds.linked = start && stop;
 	if (legacy && !SaveCredentials(creds)) {
 		MessageBoxW(nullptr, L"旧版明文凭证未能加密，请检查配置文件权限。", L"B站直播", MB_ICONWARNING);
 		return false;
@@ -499,8 +525,8 @@ bool BiliApi::SaveCredentials(const BiliCredentials &creds) {
 	if (path.empty() || !creds.IsValid()) return false;
 	std::string data = "SESSDATA=" + creds.sessdata + "\nbili_jct=" + creds.bili_jct +
 		"\nDedeUserID=" + creds.dede_userid + "\nlinked_start=" +
-		(creds.auto_start_obs_stream ? "1" : "0") + "\nlinked_stop=" +
-		(creds.linked_stop ? "1\n" : "0\n");
+		(creds.linked ? "1" : "0") + "\nlinked_stop=" +
+		(creds.linked ? "1\n" : "0\n");
 	DATA_BLOB input{(DWORD)data.size(), (BYTE *)data.data()}, encrypted{};
 	if (!CryptProtectData(&input, nullptr, nullptr, nullptr, nullptr,
 		CRYPTPROTECT_UI_FORBIDDEN, &encrypted)) return false;
@@ -581,15 +607,17 @@ BiliRoomInfo BiliApi::GetRoomInfo(const BiliCredentials &creds) {
 		L"/xlive/app-blink/v1/room/GetInfo?platform=pc",
 		creds.ToCookieHeader());
 	if (!http.ok) {
+		if (http.status == 401) res.code = -101;
 		res.error = http.error;
 		return res;
 	}
 	JsonVal j;
-	if (!ParseJson(http.body, j)) {
+	if (!ParseJson(http.body, j) || j["code"].type != JsonVal::Int) {
 		res.error = "解析直播间信息失败";
 		return res;
 	}
-	if (j["code"].i != 0) {
+	res.code = (int)j["code"].i;
+	if (res.code != 0) {
 		res.error = !j["message"].s.empty() ? j["message"].s : ("错误码: " + std::to_string(j["code"].i));
 		return res;
 	}
@@ -628,11 +656,12 @@ BiliSimpleResult BiliApi::UpdateRoomTitle(const BiliCredentials &creds, int64_t 
 		body,
 		L"application/x-www-form-urlencoded; charset=UTF-8");
 	if (!http.ok) {
+		if (http.status == 401) res.code = -101;
 		res.error = http.error;
 		return res;
 	}
 	JsonVal j;
-	if (!ParseJson(http.body, j)) {
+	if (!ParseJson(http.body, j) || j["code"].type != JsonVal::Int) {
 		res.error = "解析响应失败";
 		return res;
 	}
@@ -700,11 +729,12 @@ BiliSimpleResult BiliApi::UpdateRoomArea(const BiliCredentials &creds, int64_t r
 		body,
 		L"application/x-www-form-urlencoded; charset=UTF-8");
 	if (!http.ok) {
+		if (http.status == 401) res.code = -101;
 		res.error = http.error;
 		return res;
 	}
 	JsonVal j;
-	if (!ParseJson(http.body, j)) {
+	if (!ParseJson(http.body, j) || j["code"].type != JsonVal::Int) {
 		res.error = "解析响应失败";
 		return res;
 	}
@@ -721,7 +751,7 @@ BiliStartLiveResult BiliApi::StartLive(const BiliCredentials &creds, int64_t roo
 	if (!BuildSignedBody(creds, {
 			{"room_id", std::to_string(room_id)},
 			{"area_v2", std::to_string(area_v2)},
-		}, signedBody, err)) {
+		}, signedBody, err, res.code)) {
 		res.error = err;
 		return res;
 	}
@@ -734,12 +764,13 @@ BiliStartLiveResult BiliApi::StartLive(const BiliCredentials &creds, int64_t roo
 		signedBody,
 		L"application/x-www-form-urlencoded; charset=UTF-8");
 	if (!http.ok) {
+		if (http.status == 401) res.code = -101;
 		res.error = http.error;
 		return res;
 	}
 
 	JsonVal j;
-	if (!ParseJson(http.body, j)) {
+	if (!ParseJson(http.body, j) || j["code"].type != JsonVal::Int) {
 		res.error = "解析开播响应失败";
 		return res;
 	}
@@ -777,7 +808,7 @@ BiliSimpleResult BiliApi::StopLive(const BiliCredentials &creds, int64_t room_id
 	std::string err;
 	if (!BuildSignedBody(creds, {
 			{"room_id", std::to_string(room_id)},
-		}, signedBody, err)) {
+		}, signedBody, err, res.code)) {
 		res.error = err;
 		return res;
 	}
@@ -790,11 +821,12 @@ BiliSimpleResult BiliApi::StopLive(const BiliCredentials &creds, int64_t room_id
 		signedBody,
 		L"application/x-www-form-urlencoded; charset=UTF-8");
 	if (!http.ok) {
+		if (http.status == 401) res.code = -101;
 		res.error = http.error;
 		return res;
 	}
 	JsonVal j;
-	if (!ParseJson(http.body, j)) {
+	if (!ParseJson(http.body, j) || j["code"].type != JsonVal::Int) {
 		res.error = "解析停播响应失败";
 		return res;
 	}

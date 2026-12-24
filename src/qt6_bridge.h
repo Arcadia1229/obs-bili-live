@@ -146,6 +146,7 @@ public:
 	void (*QWidget_setWindowTitle)(void *self, const Qt6ArrayData *title) = nullptr;
 	void (*QWidget_resize)(void *self, int w, int h) = nullptr;
 	void (*QWidget_setFixedSize)(void *self, int w, int h) = nullptr;
+	void (*QWidget_setMinimumHeight)(void *self, int h) = nullptr;
 	void (*QWidget_setMinimumWidth)(void *self, int w) = nullptr;
 	void (*QWidget_setStyleSheet)(void *self, const Qt6ArrayData *qss) = nullptr;
 	void *(*QWidget_parentWidget)(const void *self) = nullptr;
@@ -247,6 +248,7 @@ public:
 		LOAD_W(QWidget_setWindowTitle, "?setWindowTitle@QWidget@@QEAAXAEBVQString@@@Z");
 		LOAD_W(QWidget_resize, "?resize@QWidget@@QEAAXHH@Z");
 		LOAD_W(QWidget_setFixedSize, "?setFixedSize@QWidget@@QEAAXHH@Z");
+		LOAD_W(QWidget_setMinimumHeight, "?setMinimumHeight@QWidget@@QEAAXH@Z");
 		LOAD_W(QWidget_setMinimumWidth, "?setMinimumWidth@QWidget@@QEAAXH@Z");
 		LOAD_W(QWidget_setStyleSheet, "?setStyleSheet@QWidget@@QEAAXAEBVQString@@@Z");
 		LOAD_W(QWidget_parentWidget, "?parentWidget@QWidget@@QEBAPEAV1@XZ");
