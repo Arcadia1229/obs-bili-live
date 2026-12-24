@@ -88,7 +88,7 @@ public:
 	static std::string GetConfigPath();
 	static bool LoadCredentials(BiliCredentials &out);
 	static bool SaveCredentials(const BiliCredentials &creds);
-	static void ClearCredentials();
+	static bool ClearCredentials();
 
 	static BiliQrLoginSession GenerateLoginQr();
 	static BiliQrPollResult PollLoginQr(const std::string &qrcode_key);

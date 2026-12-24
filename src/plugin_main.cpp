@@ -13,6 +13,10 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <functional>
 #include <vector>
 
 // ============================================================================
@@ -48,6 +52,8 @@ struct ObsApi {
 	void (*obs_frontend_add_event_callback)(obs_frontend_event_cb cb, void *private_data) = nullptr;
 	void (*obs_frontend_remove_event_callback)(obs_frontend_event_cb cb, void *private_data) = nullptr;
 	void *(*obs_frontend_get_main_window)(void) = nullptr;
+	bool (*obs_frontend_streaming_active)(void) = nullptr;
+	obs_service_t *(*obs_frontend_get_streaming_service)(void) = nullptr;
 	void (*obs_frontend_set_streaming_service)(obs_service_t *service) = nullptr;
 	void (*obs_frontend_save_streaming_service)(void) = nullptr;
 
@@ -67,6 +73,8 @@ struct ObsApi {
 		LOAD_FE(obs_frontend_add_event_callback);
 		LOAD_FE(obs_frontend_remove_event_callback);
 		LOAD_FE(obs_frontend_get_main_window);
+		LOAD_FE(obs_frontend_streaming_active);
+		LOAD_FE(obs_frontend_get_streaming_service);
 		LOAD_FE(obs_frontend_set_streaming_service);
 		LOAD_FE(obs_frontend_save_streaming_service);
 		#undef LOAD_OBS
@@ -110,20 +118,22 @@ static void CopyTextToClipboard(HWND hwnd, const std::string &text) {
 	CloseClipboard();
 }
 
-static void ApplyObsRtmpSettingsOnly(const std::string &server, const std::string &key) {
-	if (server.empty() || key.empty()) return;
+static bool ApplyObsRtmpSettingsOnly(const std::string &server, const std::string &key) {
+	if (server.empty() || key.empty() || g_api.obs_frontend_streaming_active()) return false;
 	obs_data_t *settings = g_api.obs_data_create();
+	if (!settings) return false;
 	g_api.obs_data_set_string(settings, "server", server.c_str());
 	g_api.obs_data_set_string(settings, "key", key.c_str());
 
 	obs_service_t *svc = g_api.obs_service_create("rtmp_custom", "Bilibili Live", settings, nullptr);
 	g_api.obs_data_release(settings);
 
-	if (svc) {
-		g_api.obs_frontend_set_streaming_service(svc);
-		g_api.obs_frontend_save_streaming_service();
-		g_api.obs_service_release(svc);
-	}
+	if (!svc) return false;
+	g_api.obs_frontend_set_streaming_service(svc);
+	bool applied = g_api.obs_frontend_get_streaming_service() == svc;
+	if (applied) g_api.obs_frontend_save_streaming_service();
+	g_api.obs_service_release(svc);
+	return applied;
 }
 
 // ============================================================================
@@ -147,7 +157,56 @@ enum class UiMode {
 	FaceAuthQr,
 };
 
+class RequestQueue {
+	std::mutex mutex;
+	std::condition_variable ready;
+	std::deque<std::function<void()>> pending;
+	bool stopping = false;
+	std::thread worker{[this] {
+		std::unique_lock<std::mutex> lock(mutex);
+		for (;;) {
+			ready.wait(lock, [this] { return stopping || !pending.empty(); });
+			if (stopping) return;
+			auto task = std::move(pending.front());
+			pending.pop_front();
+			lock.unlock();
+			task();
+			lock.lock();
+		}
+	}};
+
+public:
+	void Submit(std::function<void()> task) {
+		std::lock_guard<std::mutex> lock(mutex);
+		if (stopping) return;
+		pending.push_back(std::move(task));
+		ready.notify_one();
+	}
+
+	void CancelPending() {
+		std::lock_guard<std::mutex> lock(mutex);
+		pending.clear();
+	}
+
+	void Stop() {
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			stopping = true;
+			pending.clear();
+		}
+		ready.notify_one();
+		if (worker.joinable()) worker.join();
+	}
+
+	~RequestQueue() { Stop(); }
+};
+
 struct BiliState {
+	RequestQueue tasks;
+	WPARAM generation = 1;
+	bool qrLoading = false;
+	bool polling = false;
+	bool fetching = false;
 	// Invisible message-only HWND on Qt main thread for thread-safe async dispatch & QR timer
 	HWND msgHwnd = nullptr;
 
@@ -350,37 +409,52 @@ static void UpdateRoomInfoUI(BiliState *st) {
 // Async operations (worker threads -> PostMessageW -> msgHwnd on Qt GUI thread)
 // ============================================================================
 
-static void StartLoginQrAsync(BiliState *st) {
+static void ResetRequests(BiliState *st) {
 	if (st->msgHwnd) KillTimer(st->msgHwnd, TIMER_QR_POLL);
-	st->mode = UiMode::LoginQr;
+	++st->generation;
+	st->tasks.CancelPending();
+	st->qrLoading = st->polling = st->fetching = false;
+	st->areaListLoading = st->pendingStartAfterRoomInfo = false;
 	st->currentQrKey.clear();
 	st->hasQrImage = false;
+}
+
+static void StartLoginQrAsync(BiliState *st) {
+	if (st->qrLoading || st->creds.IsValid()) return;
+	ResetRequests(st);
+	st->qrLoading = true;
+	st->mode = UiMode::LoginQr;
 	UpdateViewMode(st);
 	SetStatus(st, "正在获取 B 站登录二维码...");
 
 	HWND hwnd = st->msgHwnd;
-	std::thread([hwnd]() {
+	st->tasks.Submit([generation = st->generation, hwnd]() {
 		auto *res = new BiliQrLoginSession(BiliApi::GenerateLoginQr());
-		if (!PostMessageW(hwnd, WM_BILI_QR_READY, 0, (LPARAM)res)) delete res;
-	}).detach();
+		if (!PostMessageW(hwnd, WM_BILI_QR_READY, generation, (LPARAM)res)) delete res;
+	});
 }
 
 static void FetchRoomInfoAsync(BiliState *st) {
-	if (!st->creds.IsValid()) return;
+	if (!st->creds.IsValid() || st->fetching || st->busy) return;
+	st->fetching = true;
 	SetStatus(st, "正在获取直播间信息...");
 	HWND hwnd = st->msgHwnd;
 	BiliCredentials creds = st->creds;
-	std::thread([hwnd, creds]() {
+	st->tasks.Submit([generation = st->generation, hwnd, creds]() {
 		auto *res = new BiliRoomInfo(BiliApi::GetRoomInfo(creds));
-		if (!PostMessageW(hwnd, WM_BILI_ROOM_INFO_DONE, 0, (LPARAM)res)) delete res;
-	}).detach();
+		if (!PostMessageW(hwnd, WM_BILI_ROOM_INFO_DONE, generation, (LPARAM)res)) delete res;
+	});
 }
 
 static void StartLiveAsync(BiliState *st) {
 	if (st->busy) return;
 	if (!st->creds.IsValid()) {
 		ShowSettingsDialog(false);
-		StartLoginQrAsync(st);
+		return;
+	}
+	if (g_api.obs_frontend_streaming_active()) {
+		SyncDockButton(st);
+		MessageBoxW(nullptr, L"OBS 正在推流，请停止推流后再开启 B 站直播。", L"B站直播", MB_ICONWARNING);
 		return;
 	}
 	if (!st->room.ok || st->room.room_id <= 0) {
@@ -397,10 +471,10 @@ static void StartLiveAsync(BiliState *st) {
 	BiliCredentials creds = st->creds;
 	int64_t roomId = st->room.room_id;
 	int64_t areaId = st->room.area_v2_id;
-	std::thread([hwnd, creds, roomId, areaId]() {
+	st->tasks.Submit([generation = st->generation, hwnd, creds, roomId, areaId]() {
 		auto *res = new BiliStartLiveResult(BiliApi::StartLive(creds, roomId, areaId));
-		if (!PostMessageW(hwnd, WM_BILI_START_DONE, 0, (LPARAM)res)) delete res;
-	}).detach();
+		if (!PostMessageW(hwnd, WM_BILI_START_DONE, generation, (LPARAM)res)) delete res;
+	});
 }
 
 static void StopLiveAsync(BiliState *st) {
@@ -413,10 +487,10 @@ static void StopLiveAsync(BiliState *st) {
 	HWND hwnd = st->msgHwnd;
 	BiliCredentials creds = st->creds;
 	int64_t roomId = st->room.room_id;
-	std::thread([hwnd, creds, roomId]() {
+	st->tasks.Submit([generation = st->generation, hwnd, creds, roomId]() {
 		auto *res = new BiliSimpleResult(BiliApi::StopLive(creds, roomId));
-		if (!PostMessageW(hwnd, WM_BILI_STOP_DONE, 0, (LPARAM)res)) delete res;
-	}).detach();
+		if (!PostMessageW(hwnd, WM_BILI_STOP_DONE, generation, (LPARAM)res)) delete res;
+	});
 }
 
 static void SaveTitleAsync(BiliState *st) {
@@ -433,10 +507,10 @@ static void SaveTitleAsync(BiliState *st) {
 	HWND hwnd = st->msgHwnd;
 	BiliCredentials creds = st->creds;
 	int64_t roomId = st->room.room_id;
-	std::thread([hwnd, creds, roomId, newTitle]() {
+	st->tasks.Submit([generation = st->generation, hwnd, creds, roomId, newTitle]() {
 		auto *res = new BiliSimpleResult(BiliApi::UpdateRoomTitle(creds, roomId, newTitle));
-		if (!PostMessageW(hwnd, WM_BILI_TITLE_DONE, 0, (LPARAM)res)) delete res;
-	}).detach();
+		if (!PostMessageW(hwnd, WM_BILI_TITLE_DONE, generation, (LPARAM)res)) delete res;
+	});
 }
 
 // ============================================================================
@@ -449,7 +523,6 @@ static void on_dock_btn_clicked(void *ud) {
 	if (!st->creds.IsValid()) {
 		SyncDockButton(st);
 		ShowSettingsDialog(false);
-		StartLoginQrAsync(st);
 		return;
 	}
 	if (st->room.ok && st->room.live_status == 1) {
@@ -480,7 +553,15 @@ static void on_refresh_info_clicked(void *ud) { FetchRoomInfoAsync(static_cast<B
 
 static void on_logout_clicked(void *ud) {
 	auto *st = static_cast<BiliState *>(ud);
-	BiliApi::ClearCredentials();
+	if (st->busy) {
+		SetStatus(st, "请等待当前操作完成后再退出登录");
+		return;
+	}
+	if (!BiliApi::ClearCredentials()) {
+		SetStatus(st, "无法删除登录凭证，请检查配置文件权限");
+		return;
+	}
+	if (st->areaDialog) g_qt.QWidget_hide(st->areaDialog);
 	st->creds = {};
 	st->room = {};
 	st->rtmpAddr.clear();
@@ -587,10 +668,10 @@ static void ConfirmSelectedArea(BiliState *st) {
 	BiliCredentials creds = st->creds;
 	int64_t roomId = st->room.room_id;
 	int64_t areaId = st->pendingArea.id;
-	std::thread([hwnd, creds, roomId, areaId]() {
+	st->tasks.Submit([generation = st->generation, hwnd, creds, roomId, areaId]() {
 		auto *res = new BiliSimpleResult(BiliApi::UpdateRoomArea(creds, roomId, areaId));
-		if (!PostMessageW(hwnd, WM_BILI_AREA_UPDATE_DONE, 0, (LPARAM)res)) delete res;
-	}).detach();
+		if (!PostMessageW(hwnd, WM_BILI_AREA_UPDATE_DONE, generation, (LPARAM)res)) delete res;
+	});
 }
 
 static void on_area_ok_clicked(void *ud) { ConfirmSelectedArea(static_cast<BiliState *>(ud)); }
@@ -671,10 +752,10 @@ static void on_change_area_clicked(void *ud) {
 		g_qt.QListWidget_clear(st->listSubArea);
 		g_qt.ListWidgetInsertItem(st->listSubArea, 0, "正在加载 B 站分区列表...");
 		HWND hwnd = st->msgHwnd;
-		std::thread([hwnd]() {
+		st->tasks.Submit([generation = st->generation, hwnd]() {
 			auto *res = new BiliAreaListResult(BiliApi::GetAreaList());
-			if (!PostMessageW(hwnd, WM_BILI_AREA_LIST_DONE, 0, (LPARAM)res)) delete res;
-		}).detach();
+			if (!PostMessageW(hwnd, WM_BILI_AREA_LIST_DONE, generation, (LPARAM)res)) delete res;
+		});
 	}
 }
 
@@ -704,8 +785,9 @@ static void on_toggle_key_clicked(void *ud) {
 static void on_apply_obs_clicked(void *ud) {
 	auto *st = static_cast<BiliState *>(ud);
 	if (!st->rtmpAddr.empty() && !st->rtmpCode.empty()) {
-		ApplyObsRtmpSettingsOnly(st->rtmpAddr, st->rtmpCode);
-		SetStatus(st, "已将 B 站推流地址与推流码填入 OBS 设置");
+		SetStatus(st, ApplyObsRtmpSettingsOnly(st->rtmpAddr, st->rtmpCode)
+			? "已将 B 站推流地址与推流码填入 OBS 设置"
+			: "写入失败，请确认 OBS 已停止推流后重试");
 	} else {
 		SetStatus(st, "当前尚无推流码，请先点击控制面板的「开始B站直播」");
 	}
@@ -713,7 +795,7 @@ static void on_apply_obs_clicked(void *ud) {
 
 static void on_close_clicked(void *ud) {
 	auto *st = static_cast<BiliState *>(ud);
-	if (st->msgHwnd) KillTimer(st->msgHwnd, TIMER_QR_POLL);
+	if (st->mode == UiMode::LoginQr) ResetRequests(st);
 	if (st->dialog) g_qt.QWidget_hide(st->dialog);
 }
 
@@ -943,18 +1025,20 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 	switch (msg) {
 	case WM_TIMER:
-		if (wp == TIMER_QR_POLL && st && st->mode == UiMode::LoginQr && !st->currentQrKey.empty()) {
+		if (wp == TIMER_QR_POLL && st && st->mode == UiMode::LoginQr && !st->polling && !st->currentQrKey.empty()) {
+			st->polling = true;
 			std::string key = st->currentQrKey;
-			std::thread([hwnd, key]() {
+			st->tasks.Submit([generation = st->generation, hwnd, key]() {
 				auto *res = new BiliQrPollResult(BiliApi::PollLoginQr(key));
-				if (!PostMessageW(hwnd, WM_BILI_QR_POLL_DONE, 0, (LPARAM)res)) delete res;
-			}).detach();
+				if (!PostMessageW(hwnd, WM_BILI_QR_POLL_DONE, generation, (LPARAM)res)) delete res;
+			});
 		}
 		return 0;
 
 	case WM_BILI_QR_READY: {
 		std::unique_ptr<BiliQrLoginSession> res((BiliQrLoginSession *)lp);
-		if (!st || st->mode != UiMode::LoginQr) return 0;
+		if (!st || wp != st->generation || st->mode != UiMode::LoginQr) return 0;
+		st->qrLoading = false;
 		if (!res->ok) {
 			SetStatus(st, "获取二维码失败：" + res->error);
 			return 0;
@@ -968,11 +1052,13 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 	case WM_BILI_QR_POLL_DONE: {
 		std::unique_ptr<BiliQrPollResult> res((BiliQrPollResult *)lp);
-		if (!st || st->mode != UiMode::LoginQr) return 0;
+		if (!st || wp != st->generation || st->mode != UiMode::LoginQr) return 0;
+		st->polling = false;
 		if (res->code == 0 && res->creds.IsValid()) {
-			KillTimer(hwnd, TIMER_QR_POLL);
+			ResetRequests(st);
 			st->creds = res->creds;
-			BiliApi::SaveCredentials(st->creds);
+			if (!BiliApi::SaveCredentials(st->creds))
+				MessageBoxW(hwnd, L"无法保存登录凭证，下次启动需要重新扫码。", L"B站直播", MB_ICONWARNING);
 			st->mode = UiMode::Settings;
 			UpdateViewMode(st);
 			SetStatus(st, "登录成功！正在获取直播间信息...");
@@ -980,7 +1066,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		} else if (res->code == 86090) {
 			SetStatus(st, "已扫码，请在手机上点击确认登录...");
 		} else if (res->code == 86038) {
-			KillTimer(hwnd, TIMER_QR_POLL);
+			ResetRequests(st);
 			SetStatus(st, "二维码已过期，请点击「刷新二维码」");
 		}
 		return 0;
@@ -988,14 +1074,15 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 	case WM_BILI_ROOM_INFO_DONE: {
 		std::unique_ptr<BiliRoomInfo> res((BiliRoomInfo *)lp);
-		if (!st) return 0;
+		if (!st || wp != st->generation) return 0;
+		st->fetching = false;
 		st->room = *res;
 		UpdateRoomInfoUI(st);
 		if (res->ok) {
 			SetStatus(st, "直播间信息已就绪");
 			if (st->pendingStartAfterRoomInfo) {
 				st->pendingStartAfterRoomInfo = false;
-				StartLiveAsync(st);
+				if (res->live_status != 1 && res->room_id > 0) StartLiveAsync(st);
 			}
 		} else {
 			st->pendingStartAfterRoomInfo = false;
@@ -1006,7 +1093,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 	case WM_BILI_TITLE_DONE: {
 		std::unique_ptr<BiliSimpleResult> res((BiliSimpleResult *)lp);
-		if (!st) return 0;
+		if (!st || wp != st->generation) return 0;
 		st->busy = false;
 		if (st->btnSaveTitle) g_qt.QWidget_setEnabled(st->btnSaveTitle, true);
 		SyncDockButton(st);
@@ -1016,7 +1103,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 	case WM_BILI_AREA_LIST_DONE: {
 		std::unique_ptr<BiliAreaListResult> res((BiliAreaListResult *)lp);
-		if (!st) return 0;
+		if (!st || wp != st->generation) return 0;
 		st->areaListLoading = false;
 		if (res->ok) {
 			st->areaParents = std::move(res->parents);
@@ -1034,7 +1121,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 	case WM_BILI_AREA_UPDATE_DONE: {
 		std::unique_ptr<BiliSimpleResult> res((BiliSimpleResult *)lp);
-		if (!st) return 0;
+		if (!st || wp != st->generation) return 0;
 		st->busy = false;
 		if (st->btnChangeArea) g_qt.QWidget_setEnabled(st->btnChangeArea, true);
 		if (res->ok) {
@@ -1052,7 +1139,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 	case WM_BILI_START_DONE: {
 		std::unique_ptr<BiliStartLiveResult> res((BiliStartLiveResult *)lp);
-		if (!st) return 0;
+		if (!st || wp != st->generation) return 0;
 		st->busy = false;
 
 		if (res->ok) {
@@ -1063,8 +1150,12 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 			st->room.live_status = 1;
 			UpdateRoomInfoUI(st);
 
-			ApplyObsRtmpSettingsOnly(st->rtmpAddr, st->rtmpCode);
-			SetStatus(st, "B 站直播已开启，推流码已自动填入 OBS 设置，请点击 OBS「开始直播」推流。");
+			if (ApplyObsRtmpSettingsOnly(st->rtmpAddr, st->rtmpCode)) {
+				SetStatus(st, "B 站直播已开启，推流码已自动填入 OBS 设置，请点击 OBS「开始直播」推流。");
+			} else {
+				ShowSettingsDialog(false);
+				SetStatus(st, "B 站已开播，但 OBS 配置未应用。请确认已停止推流后手动填入。");
+			}
 			if (g_api.blog) g_api.blog(LOG_INFO, "[obs-bili-live] B站开播成功 (room_id=%lld)", (long long)st->room.room_id);
 		} else if (res->need_face_auth && !res->face_auth_qr.empty()) {
 			SyncDockButton(st);
@@ -1095,7 +1186,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 	case WM_BILI_STOP_DONE: {
 		std::unique_ptr<BiliSimpleResult> res((BiliSimpleResult *)lp);
-		if (!st) return 0;
+		if (!st || wp != st->generation) return 0;
 		st->busy = false;
 
 		if (res->ok) {
@@ -1112,6 +1203,18 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	}
 	}
 	return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void ShutdownRequests(BiliState *st) {
+	ResetRequests(st);
+	st->tasks.Stop();
+	if (!st->msgHwnd) return;
+	// Release posted payloads through the stale-generation branches.
+	MSG msg;
+	while (PeekMessageW(&msg, st->msgHwnd, WM_BILI_QR_READY, WM_BILI_STOP_DONE, PM_REMOVE))
+		MsgWndProc(msg.hwnd, msg.message, msg.wParam, msg.lParam);
+	DestroyWindow(st->msgHwnd);
+	st->msgHwnd = nullptr;
 }
 
 static void EnsureMessagePumpCreated() {
@@ -1188,11 +1291,7 @@ static void on_frontend_event(int event, void *private_data) {
 		InjectControlsDockButton();
 	} else if (event == OBS_FRONTEND_EVENT_EXIT) {
 		if (g_st) {
-			if (g_st->msgHwnd) {
-				KillTimer(g_st->msgHwnd, TIMER_QR_POLL);
-				DestroyWindow(g_st->msgHwnd);
-				g_st->msgHwnd = nullptr;
-			}
+			ShutdownRequests(g_st);
 			if (g_st->dialog && g_qt.loaded) {
 				g_qt.QObject_deleteLater(g_st->dialog);
 				g_st->dialog = nullptr;
@@ -1248,7 +1347,8 @@ OBS_EXPORT void obs_module_unload(void) {
 		g_api.obs_frontend_remove_event_callback(on_frontend_event, nullptr);
 	}
 	if (g_st) {
-		if (g_st->msgHwnd && IsWindow(g_st->msgHwnd)) DestroyWindow(g_st->msgHwnd);
+		ShutdownRequests(g_st);
+		UnregisterClassW(L"ObsBiliLiveMsgPumpClass", g_hInst);
 		delete g_st;
 		g_st = nullptr;
 	}

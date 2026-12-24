@@ -35,6 +35,13 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 编译产物位于 `build\obs-bili-live.dll`。
 
+## 升级与测试
+
+- 首次加载时，插件会将默认位置的旧版明文 `config.ini` 迁移到 Windows DPAPI 加密格式。文件名不变，旧版本无法读取新格式。更换 Windows 用户或回退版本时可能需要重新扫码。
+- 退出登录会删除插件的登录凭证。OBS 自己保存的推流设置不在该加密范围内，分享 OBS 配置前请移除推流码。
+- OBS 正在推流时，插件会阻止开播和写入新推流配置。退出 OBS 时会等待当前网络操作结束，慢网下可能延迟退出。
+- 在仓库根目录运行 `.\tests\run.ps1`，使用 `build` 下的临时配置验证凭证迁移和异步请求管理。可通过 `-ZigPath` 指定编译器路径。
+
 ## 致谢
 
 - B 站 `pc_link` 签名与开播流程参考自 [Ganlv 的 Bilibili 开播油猴脚本](https://greasyfork.org/scripts/575432)。

@@ -3,6 +3,7 @@
 
 #include <windows.h>
 #include <winhttp.h>
+#include <wincrypt.h>
 #include <shlobj.h>
 #include <algorithm>
 #include <cstdio>
@@ -429,45 +430,79 @@ std::string BiliApi::GetConfigPath() {
 		CreateDirectoryW(dir.c_str(), nullptr);
 		return WideToUtf8(dir + L"\\config.ini");
 	}
-	return "obs-bili-live.ini";
+	return {};
 }
 
 bool BiliApi::LoadCredentials(BiliCredentials &out) {
-	std::wstring path = Utf8ToWide(GetConfigPath());
+	out = {};
+	auto path = Utf8ToWide(GetConfigPath());
 	FILE *f = _wfopen(path.c_str(), L"rb");
 	if (!f) return false;
-	char line[2048];
-	while (fgets(line, sizeof(line), f)) {
-		std::string s(line);
-		while (!s.empty() && (s.back() == '\r' || s.back() == '\n')) s.pop_back();
-		size_t eq = s.find('=');
-		if (eq == std::string::npos) continue;
-		std::string k = s.substr(0, eq);
-		std::string v = s.substr(eq + 1);
-		if (k == "SESSDATA") out.sessdata = v;
-		else if (k == "bili_jct") out.bili_jct = v;
-		else if (k == "DedeUserID") out.dede_userid = v;
-		else if (k == "auto_start_obs_stream") out.auto_start_obs_stream = (v != "0");
-	}
+	std::string data(65536, '\0');
+	size_t n = fread(data.data(), 1, data.size(), f);
+	bool complete = feof(f) && !ferror(f);
 	fclose(f);
-	return out.IsValid();
-}
+	if (!complete || !n) return false;
+	data.resize(n);
 
-bool BiliApi::SaveCredentials(const BiliCredentials &creds) {
-	std::wstring path = Utf8ToWide(GetConfigPath());
-	FILE *f = _wfopen(path.c_str(), L"wb");
-	if (!f) return false;
-	fprintf(f, "SESSDATA=%s\n", creds.sessdata.c_str());
-	fprintf(f, "bili_jct=%s\n", creds.bili_jct.c_str());
-	fprintf(f, "DedeUserID=%s\n", creds.dede_userid.c_str());
-	fprintf(f, "auto_start_obs_stream=%d\n", creds.auto_start_obs_stream ? 1 : 0);
-	fclose(f);
+	bool legacy = data.compare(0, 9, "SESSDATA=") == 0;
+	if (!legacy) {
+		DATA_BLOB input{(DWORD)n, (BYTE *)data.data()}, plain{};
+		if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr,
+			CRYPTPROTECT_UI_FORBIDDEN, &plain)) return false;
+		data.assign((char *)plain.pbData, plain.cbData);
+		SecureZeroMemory(plain.pbData, plain.cbData);
+		LocalFree(plain.pbData);
+	}
+
+	BiliCredentials creds;
+	std::istringstream lines(data);
+	std::string line;
+	while (std::getline(lines, line)) {
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+		size_t eq = line.find('=');
+		if (eq == std::string::npos) continue;
+		auto k = line.substr(0, eq), v = line.substr(eq + 1);
+		if (k == "SESSDATA") creds.sessdata = v;
+		else if (k == "bili_jct") creds.bili_jct = v;
+		else if (k == "DedeUserID") creds.dede_userid = v;
+		else if (k == "auto_start_obs_stream") creds.auto_start_obs_stream = (v != "0");
+	}
+	if (!creds.IsValid()) return false;
+	if (legacy && !SaveCredentials(creds)) {
+		MessageBoxW(nullptr, L"旧版明文凭证未能加密，请检查配置文件权限。", L"B站直播", MB_ICONWARNING);
+		return false;
+	}
+	out = std::move(creds);
 	return true;
 }
 
-void BiliApi::ClearCredentials() {
-	std::wstring path = Utf8ToWide(GetConfigPath());
-	DeleteFileW(path.c_str());
+bool BiliApi::SaveCredentials(const BiliCredentials &creds) {
+	auto path = Utf8ToWide(GetConfigPath());
+	if (path.empty() || !creds.IsValid()) return false;
+	std::string data = "SESSDATA=" + creds.sessdata + "\nbili_jct=" + creds.bili_jct +
+		"\nDedeUserID=" + creds.dede_userid + "\nauto_start_obs_stream=" +
+		(creds.auto_start_obs_stream ? "1\n" : "0\n");
+	DATA_BLOB input{(DWORD)data.size(), (BYTE *)data.data()}, encrypted{};
+	if (!CryptProtectData(&input, nullptr, nullptr, nullptr, nullptr,
+		CRYPTPROTECT_UI_FORBIDDEN, &encrypted)) return false;
+
+	// Replace only after a complete write so migration preserves the original on failure.
+	auto temp = path + L".tmp";
+	FILE *f = _wfopen(temp.c_str(), L"wb");
+	bool ok = f && fwrite(encrypted.pbData, 1, encrypted.cbData, f) == encrypted.cbData;
+	LocalFree(encrypted.pbData);
+	if (!f) return false;
+	if (fclose(f) != 0) ok = false;
+	if (ok && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+		return true;
+	DeleteFileW(temp.c_str());
+	return false;
+}
+
+bool BiliApi::ClearCredentials() {
+	auto path = Utf8ToWide(GetConfigPath());
+	return !path.empty() && (DeleteFileW(path.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND);
 }
 
 BiliQrLoginSession BiliApi::GenerateLoginQr() {
