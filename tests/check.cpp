@@ -8,9 +8,9 @@ int main() {
 	assert(BiliApi::ClearCredentials());
 	BiliCredentials c;
 	assert(!BiliApi::LoadCredentials(c));
-	std::ofstream("fixture.ini") << "SESSDATA=dummy=1\nbili_jct=test123\nDedeUserID=123\nauto_start_obs_stream=0\n";
+	std::ofstream("fixture.ini") << "SESSDATA=dummy=1\nbili_jct=test123\nDedeUserID=123\nauto_start_obs_stream=1\n";
 	assert(BiliApi::LoadCredentials(c));
-	assert(c.sessdata=="dummy=1" && c.bili_jct=="test123" && !c.auto_start_obs_stream);
+	assert(c.sessdata=="dummy=1" && c.bili_jct=="test123" && !c.auto_start_obs_stream && !c.linked_stop);
 	{
 		std::ifstream f("fixture.ini",std::ios::binary);
 		std::string bytes((std::istreambuf_iterator<char>(f)), {});
@@ -32,7 +32,65 @@ int main() {
 	release.set_value();
 	MsgWndProc(nullptr,WM_BILI_ROOM_INFO_DONE,old,(LPARAM)new BiliRoomInfo{true,42});
 	assert(!state.room.ok);
+	// Substitute OBS calls. The worker is blocked, so no network task can run.
+	std::promise<void> blocked, unblock;
+	state.tasks.Submit([&]{blocked.set_value();unblock.get_future().wait();});
+	blocked.get_future().wait();
+	state.msgHwnd = CreateWindowW(L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+	assert(state.msgHwnd);
+	static int starts = 0, stops = 0;
+	static bool active = false, sameService = true;
+	g_api.obs_frontend_streaming_start = [] { ++starts; };
+	g_api.obs_frontend_streaming_stop = [] { ++stops; };
+	g_api.obs_frontend_streaming_active = [] { return active; };
+	g_api.obs_frontend_get_streaming_service = [] { return (obs_service_t *)1; };
+	g_api.obs_service_get_settings = [](const obs_service_t *) { return (obs_data_t *)1; };
+	g_api.obs_data_get_string = [](obs_data_t *, const char *key) {
+		return !strcmp(key, "server") ? "test" : sameService ? "key" : "other";
+	};
+	g_api.obs_data_release = [](obs_data_t *) {};
+	state.creds = {"fake", "test", "42"};
+	state.room.ok = true;
+	state.room.room_id = 42;
+	state.room.live_status = 1;
+	state.rtmpAddr = "test";
+	state.rtmpCode = "key";
+	StartLinkedStream(&state);
+	assert(!starts);
+	state.startWithObs = state.creds.auto_start_obs_stream = true;
+	StartLinkedStream(&state);
+	StartLinkedStream(&state);
+	assert(starts == 1);
+	auto event = [&](int e) {
+		active = e != OBS_FRONTEND_EVENT_STREAMING_STOPPED;
+		on_frontend_event(e, nullptr);
+	};
+	event(OBS_FRONTEND_EVENT_STREAMING_STARTED);
+	event(OBS_FRONTEND_EVENT_STREAMING_STOPPING);
+	event(OBS_FRONTEND_EVENT_STREAMING_STOPPED);
+	assert(!state.pendingStop);
+	state.creds.linked_stop = true;
+	event(OBS_FRONTEND_EVENT_STREAMING_STARTED);
+	event(OBS_FRONTEND_EVENT_STREAMING_STOPPED);
+	assert(!state.pendingStop);
+	sameService = false;
+	event(OBS_FRONTEND_EVENT_STREAMING_STARTED);
+	event(OBS_FRONTEND_EVENT_STREAMING_STOPPING);
+	event(OBS_FRONTEND_EVENT_STREAMING_STOPPED);
+	assert(!state.pendingStop);
+	sameService = true;
+	event(OBS_FRONTEND_EVENT_STREAMING_STARTED);
+	on_dock_btn_clicked(&state);
+	assert(stops == 1);
+	event(OBS_FRONTEND_EVENT_STREAMING_STOPPING);
+	event(OBS_FRONTEND_EVENT_STREAMING_STOPPED);
+	assert(state.pendingStop);
+	MsgWndProc(state.msgHwnd, WM_TIMER, TIMER_STOP, 0);
+	assert(state.busy && !state.pendingStop);
+	state.tasks.CancelPending();
+	unblock.set_value();
 	ShutdownRequests(&state);
 	ShutdownRequests(&state);
+	puts("Opt-in start, stop, disconnect and target matching OK");
 	puts("queue cancellation, stale message, repeated shutdown OK");
 }

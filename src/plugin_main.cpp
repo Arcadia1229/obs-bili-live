@@ -36,6 +36,10 @@ enum { LOG_ERROR = 100, LOG_WARNING = 200, LOG_INFO = 300 };
 
 // Verified from OBS Studio 33.0.3 frontend/api/obs-frontend-api.h
 enum {
+	OBS_FRONTEND_EVENT_STREAMING_STARTING = 0,
+	OBS_FRONTEND_EVENT_STREAMING_STARTED = 1,
+	OBS_FRONTEND_EVENT_STREAMING_STOPPING = 2,
+	OBS_FRONTEND_EVENT_STREAMING_STOPPED = 3,
 	OBS_FRONTEND_EVENT_EXIT = 17,
 	OBS_FRONTEND_EVENT_FINISHED_LOADING = 26,
 };
@@ -52,6 +56,10 @@ struct ObsApi {
 	void (*obs_frontend_add_event_callback)(obs_frontend_event_cb cb, void *private_data) = nullptr;
 	void (*obs_frontend_remove_event_callback)(obs_frontend_event_cb cb, void *private_data) = nullptr;
 	void *(*obs_frontend_get_main_window)(void) = nullptr;
+	obs_data_t *(*obs_service_get_settings)(const obs_service_t *) = nullptr;
+	const char *(*obs_data_get_string)(obs_data_t *, const char *) = nullptr;
+	void (*obs_frontend_streaming_start)() = nullptr;
+	void (*obs_frontend_streaming_stop)() = nullptr;
 	bool (*obs_frontend_streaming_active)(void) = nullptr;
 	obs_service_t *(*obs_frontend_get_streaming_service)(void) = nullptr;
 	void (*obs_frontend_set_streaming_service)(obs_service_t *service) = nullptr;
@@ -73,6 +81,10 @@ struct ObsApi {
 		LOAD_FE(obs_frontend_add_event_callback);
 		LOAD_FE(obs_frontend_remove_event_callback);
 		LOAD_FE(obs_frontend_get_main_window);
+		LOAD_OBS(obs_service_get_settings);
+		LOAD_OBS(obs_data_get_string);
+		LOAD_FE(obs_frontend_streaming_start);
+		LOAD_FE(obs_frontend_streaming_stop);
 		LOAD_FE(obs_frontend_streaming_active);
 		LOAD_FE(obs_frontend_get_streaming_service);
 		LOAD_FE(obs_frontend_set_streaming_service);
@@ -118,6 +130,19 @@ static void CopyTextToClipboard(HWND hwnd, const std::string &text) {
 	CloseClipboard();
 }
 
+static bool MatchesService(const std::string &server, const std::string &key) {
+	if (server.empty() || key.empty()) return false;
+	auto *svc = g_api.obs_frontend_get_streaming_service();
+	if (!svc) return false;
+	auto *data = g_api.obs_service_get_settings(svc);
+	if (!data) return false;
+	const char *address = g_api.obs_data_get_string(data, "server");
+	const char *code = g_api.obs_data_get_string(data, "key");
+	bool matches = address && code && server == address && key == code;
+	g_api.obs_data_release(data);
+	return matches;
+}
+
 static bool ApplyObsRtmpSettingsOnly(const std::string &server, const std::string &key) {
 	if (server.empty() || key.empty() || g_api.obs_frontend_streaming_active()) return false;
 	obs_data_t *settings = g_api.obs_data_create();
@@ -130,7 +155,7 @@ static bool ApplyObsRtmpSettingsOnly(const std::string &server, const std::strin
 
 	if (!svc) return false;
 	g_api.obs_frontend_set_streaming_service(svc);
-	bool applied = g_api.obs_frontend_get_streaming_service() == svc;
+	bool applied = g_api.obs_frontend_get_streaming_service() == svc && MatchesService(server, key);
 	if (applied) g_api.obs_frontend_save_streaming_service();
 	g_api.obs_service_release(svc);
 	return applied;
@@ -241,6 +266,14 @@ struct BiliState {
 	void *btnToggleKey = nullptr;
 	void *btnCopyKey = nullptr;
 	void *btnApplyObs = nullptr;
+	void *linkStart = nullptr;
+	void *linkStop = nullptr;
+	bool backgroundFetch = false;
+	bool startRequested = false;
+	bool streamMatched = false;
+	bool stopping = false;
+	bool pendingStop = false;
+	bool startWithObs = false;
 
 	// Area Picker Dialog (native OBS Qt6 QDialog)
 	void *areaDialog = nullptr;
@@ -277,16 +310,25 @@ struct BiliState {
 
 static BiliState *g_st = nullptr;
 static constexpr UINT_PTR TIMER_QR_POLL = 1;
+static constexpr UINT_PTR TIMER_SYNC = 2;
+static constexpr UINT_PTR TIMER_START = 3;
+static constexpr UINT_PTR TIMER_STOP = 4;
 
 static void ShowSettingsDialog(bool refreshInfo);
 static void StartLoginQrAsync(BiliState *st);
-static void FetchRoomInfoAsync(BiliState *st);
+static void FetchRoomInfoAsync(BiliState *st, bool background = false);
 static void StartLiveAsync(BiliState *st);
 static void StopLiveAsync(BiliState *st);
 
 static void SyncDockButton(BiliState *st) {
 	if (!st || !st->dockBtn || !g_qt.loaded) return;
 
+	if (st->startRequested || st->pendingStop || st->stopping || st->pendingStartAfterRoomInfo) {
+		g_qt.QWidget_setEnabled(st->dockBtn, false);
+		g_qt.SetButtonText(st->dockBtn, st->startRequested ? "正在启动 OBS 推流..." :
+			(st->pendingStartAfterRoomInfo ? "正在确认直播状态..." : "正在停止直播..."));
+		return;
+	}
 	if (st->busy) {
 		g_qt.QWidget_setEnabled(st->dockBtn, false);
 		g_qt.SetButtonText(st->dockBtn, (st->room.live_status == 1) ? "正在停止B站直播..." : "正在开启B站直播...");
@@ -349,11 +391,32 @@ static void RenderQrToLabel(BiliState *st, const std::string &text) {
 	st->hasQrImage = g_qt.SetLabelRgb32Image(st->lblQrImage, pixels.data(), imgSize, imgSize);
 }
 
+static void SyncOptions(BiliState *st) {
+	if (!st->linkStart) return;
+	g_qt.QAbstractButton_setChecked(st->linkStart, st->creds.auto_start_obs_stream);
+	g_qt.QAbstractButton_setChecked(st->linkStop, st->creds.linked_stop);
+}
+
+static void on_link_clicked(void *ud) {
+	auto *st = static_cast<BiliState *>(ud);
+	auto next = st->creds;
+	next.auto_start_obs_stream = g_qt.QAbstractButton_isChecked(st->linkStart);
+	next.linked_stop = g_qt.QAbstractButton_isChecked(st->linkStop);
+	if (!BiliApi::SaveCredentials(next)) {
+		SyncOptions(st);
+		SetStatus(st, "联动设置保存失败，请检查配置文件权限");
+		return;
+	}
+	st->creds = next;
+	SetStatus(st, "联动设置已保存");
+}
+
 static void UpdateViewMode(BiliState *st) {
 	if (!st || !st->dialog || !g_qt.loaded) return;
 	bool isLogin = (st->mode == UiMode::LoginQr);
 	bool isFace  = (st->mode == UiMode::FaceAuthQr);
 	bool isSet   = (st->mode == UiMode::Settings);
+	if (isSet) SyncOptions(st);
 
 	g_qt.QWidget_setVisible(st->qrContainer, isLogin || isFace);
 	g_qt.QWidget_setVisible(st->settingsContainer, isSet);
@@ -368,10 +431,9 @@ static void UpdateViewMode(BiliState *st) {
 		g_qt.SetLabelText(st->lblQrTitle, "请使用手机 B 站 APP 扫码完成人脸识别");
 	}
 
-	// Recalculate minimums after hiding the other page, before resizing.
-	g_qt.QWidget_setMinimumWidth(st->dialog, isSet ? 480 : 340);
+	// Each page has a fixed client size. Only a mode change may resize it.
+	g_qt.QWidget_setFixedSize(st->dialog, isSet ? 520 : 380, isSet ? 450 : 400);
 	g_qt.QLayout_activate(st->rootLayout);
-	g_qt.QWidget_resize(st->dialog, isSet ? 520 : 380, isSet ? 450 : 400);
 }
 
 static std::string FormatAreaDisplay(const BiliRoomInfo &room) {
@@ -384,7 +446,7 @@ static std::string FormatAreaDisplay(const BiliRoomInfo &room) {
 	return area.empty() ? "未设置" : area;
 }
 
-static void UpdateRoomInfoUI(BiliState *st) {
+static void UpdateRoomInfoUI(BiliState *st, bool replaceTitle = false) {
 	if (!st || !g_qt.loaded) return;
 	if (st->lblRoomInfo) {
 		if (!st->room.ok) {
@@ -392,10 +454,11 @@ static void UpdateRoomInfoUI(BiliState *st) {
 		} else {
 			const char *liveStr = (st->room.live_status == 1) ? "直播中" : "未开播";
 			char buf[256];
-			snprintf(buf, sizeof(buf), "房间号：%lld    |    状态：%s",
-				(long long)st->room.room_id, liveStr);
+			snprintf(buf, sizeof(buf), "房间 %lld · B站%s · OBS%s",
+				(long long)st->room.room_id, liveStr,
+				g_api.obs_frontend_streaming_active() ? "推流中" : "未推流");
 			g_qt.SetLabelText(st->lblRoomInfo, buf);
-			if (st->editTitle) {
+			if (replaceTitle && st->editTitle) {
 				g_qt.SetLineEditText(st->editTitle, st->room.title.c_str());
 			}
 			std::string areaStr = FormatAreaDisplay(st->room);
@@ -440,10 +503,12 @@ static void StartLoginQrAsync(BiliState *st) {
 	});
 }
 
-static void FetchRoomInfoAsync(BiliState *st) {
-	if (!st->creds.IsValid() || st->fetching || st->busy) return;
+static void FetchRoomInfoAsync(BiliState *st, bool background) {
+	if (!st->creds.IsValid() || st->fetching || st->busy || st->startRequested ||
+	    st->pendingStop || st->stopping) return;
 	st->fetching = true;
-	SetStatus(st, "正在获取直播间信息...");
+	st->backgroundFetch = background;
+	if (!background) SetStatus(st, "正在获取直播间信息...");
 	HWND hwnd = st->msgHwnd;
 	BiliCredentials creds = st->creds;
 	st->tasks.Submit([generation = st->generation, hwnd, creds]() {
@@ -453,7 +518,7 @@ static void FetchRoomInfoAsync(BiliState *st) {
 }
 
 static void StartLiveAsync(BiliState *st) {
-	if (st->busy) return;
+	if (st->busy || st->startRequested || st->pendingStop || st->stopping) return;
 	if (!st->creds.IsValid()) {
 		ShowSettingsDialog(false);
 		return;
@@ -463,14 +528,16 @@ static void StartLiveAsync(BiliState *st) {
 		MessageBoxW(nullptr, L"OBS 正在推流，请停止推流后再开启 B 站直播。", L"B站直播", MB_ICONWARNING);
 		return;
 	}
-	if (!st->room.ok || st->room.room_id <= 0) {
+	if (st->fetching || !st->room.ok || st->room.room_id <= 0) {
 		st->pendingStartAfterRoomInfo = true;
+		SyncDockButton(st);
 		FetchRoomInfoAsync(st);
 		return;
 	}
 
 	st->busy = true;
 	SyncDockButton(st);
+	st->startWithObs = st->creds.auto_start_obs_stream;
 	SetStatus(st, "正在开启 B 站直播...");
 
 	HWND hwnd = st->msgHwnd;
@@ -500,7 +567,7 @@ static void StopLiveAsync(BiliState *st) {
 }
 
 static void SaveTitleAsync(BiliState *st) {
-	if (st->busy || !st->room.ok || !st->editTitle) return;
+	if (st->busy || st->pendingStartAfterRoomInfo || !st->room.ok || !st->editTitle) return;
 	std::string newTitle = g_qt.GetLineEditText(st->editTitle);
 	if (newTitle.empty()) {
 		SetStatus(st, "直播间标题不能为空");
@@ -525,13 +592,18 @@ static void SaveTitleAsync(BiliState *st) {
 
 static void on_dock_btn_clicked(void *ud) {
 	auto *st = static_cast<BiliState *>(ud);
-	if (!st || st->busy) return;
+	if (!st || st->busy || st->startRequested || st->pendingStop || st->stopping) return;
 	if (!st->creds.IsValid()) {
 		SyncDockButton(st);
 		ShowSettingsDialog(false);
 		return;
 	}
 	if (st->room.ok && st->room.live_status == 1) {
+		if (st->creds.linked_stop && st->streamMatched && g_api.obs_frontend_streaming_active() &&
+		    MatchesService(st->rtmpAddr, st->rtmpCode)) {
+			g_api.obs_frontend_streaming_stop();
+			return;
+		}
 		StopLiveAsync(st);
 	} else {
 		StartLiveAsync(st);
@@ -559,7 +631,7 @@ static void on_refresh_info_clicked(void *ud) { FetchRoomInfoAsync(static_cast<B
 
 static void on_logout_clicked(void *ud) {
 	auto *st = static_cast<BiliState *>(ud);
-	if (st->busy) {
+	if (st->busy || st->startRequested || st->pendingStop || st->stopping) {
 		SetStatus(st, "请等待当前操作完成后再退出登录");
 		return;
 	}
@@ -569,6 +641,9 @@ static void on_logout_clicked(void *ud) {
 	}
 	if (st->areaDialog) g_qt.QWidget_hide(st->areaDialog);
 	st->creds = {};
+	st->streamMatched = st->stopping = st->startRequested = st->pendingStop = false;
+	KillTimer(st->msgHwnd, TIMER_START);
+	KillTimer(st->msgHwnd, TIMER_STOP);
 	st->room = {};
 	st->rtmpAddr.clear();
 	st->rtmpCode.clear();
@@ -928,12 +1003,14 @@ static void EnsureQtDialogCreated(BiliState *st) {
 	g_qt.QLayout_setContentsMargins(grpStreamLay, 12, 14, 12, 12);
 	g_qt.QBoxLayout_setSpacing(grpStreamLay, 10);
 
-	void *lblHint = g_qt.CreateLabel(
-		"在 OBS 右下角控制按钮点击「开始B站直播」开启直播并自动更新推流码，再点击 OBS 原生「开始直播」开始推流。",
-		grpStream);
-	g_qt.QLabel_setWordWrap(lblHint, true);
-	g_qt.SetStyleSheet(lblHint, "opacity: 0.8;");
-	g_qt.QBoxLayout_addWidget(grpStreamLay, lblHint, 0, 0);
+	void *links = g_qt.CreateHBoxLayout(nullptr);
+	st->linkStart = g_qt.CreateCheckBox("B 站开播后自动推流", grpStream);
+	st->linkStop = g_qt.CreateCheckBox("OBS 与 B 站联动停播", grpStream);
+	for (auto *option : {st->linkStart, st->linkStop}) {
+		g_qt.ConnectButtonClicked(option, on_link_clicked, st);
+		g_qt.QBoxLayout_addWidget(links, option, 1, 0);
+	}
+	g_qt.QBoxLayout_addLayout(grpStreamLay, links, 0);
 
 	void *srvRow = g_qt.CreateHBoxLayout(nullptr);
 	void *lblSrv = g_qt.CreateLabel("服务器：", grpStream);
@@ -994,7 +1071,7 @@ static void EnsureQtDialogCreated(BiliState *st) {
 
 	st->dialog = dlg;
 	UpdateViewMode(st);
-	UpdateRoomInfoUI(st);
+	UpdateRoomInfoUI(st, true);
 	if (!st->rtmpAddr.empty()) g_qt.SetLineEditText(st->editServer, st->rtmpAddr.c_str());
 	if (!st->rtmpCode.empty()) g_qt.SetLineEditText(st->editKey, st->rtmpCode.c_str());
 }
@@ -1025,11 +1102,87 @@ static void ShowSettingsDialog(bool refreshInfo) {
 // Hidden Message-Only Window (thread-safe dispatch to Qt main thread)
 // ============================================================================
 
+static void ClearStream(BiliState *st) {
+	st->rtmpAddr.clear();
+	st->rtmpCode.clear();
+	st->streamMatched = false;
+	if (st->editServer) g_qt.SetLineEditText(st->editServer, "");
+	if (st->editKey) g_qt.SetLineEditText(st->editKey, "");
+}
+
+static void StartLinkedStream(BiliState *st) {
+	if (st->startRequested || g_api.obs_frontend_streaming_active()) return;
+	if (!st->startWithObs || !st->creds.auto_start_obs_stream) {
+		SetStatus(st, "B 站已开播，请点击 OBS「开始直播」推流。");
+		return;
+	}
+	st->startRequested = true;
+	SyncDockButton(st);
+	SetStatus(st, "B 站已开播，正在启动 OBS 推流…");
+	SetTimer(st->msgHwnd, TIMER_START, 30000, nullptr);
+	g_api.obs_frontend_streaming_start();
+}
+
+static void StreamEvent(BiliState *st, int event) {
+	switch (event) {
+	case OBS_FRONTEND_EVENT_STREAMING_STARTING:
+		st->pendingStop = st->stopping = st->streamMatched = false;
+		KillTimer(st->msgHwnd, TIMER_STOP);
+		break;
+	case OBS_FRONTEND_EVENT_STREAMING_STARTED:
+		st->startRequested = false;
+		KillTimer(st->msgHwnd, TIMER_START);
+		st->streamMatched = st->room.live_status == 1 && MatchesService(st->rtmpAddr, st->rtmpCode);
+		if (st->streamMatched) SetStatus(st, "OBS 已开始向 B 站推流");
+		break;
+	case OBS_FRONTEND_EVENT_STREAMING_STOPPING:
+		st->stopping = st->creds.linked_stop && st->streamMatched &&
+			MatchesService(st->rtmpAddr, st->rtmpCode);
+		break;
+	case OBS_FRONTEND_EVENT_STREAMING_STOPPED:
+		KillTimer(st->msgHwnd, TIMER_START);
+		if (st->startRequested) {
+			ShowSettingsDialog(false);
+			SetStatus(st, "OBS 推流未成功启动，请检查设置。B 站仍可能处于开播状态。");
+		}
+		st->startRequested = false;
+		// A disconnect or failed start without STOPPING must never close the room.
+		if (st->stopping && st->creds.linked_stop && st->streamMatched) {
+			st->pendingStop = true;
+			SetTimer(st->msgHwnd, TIMER_STOP, 250, nullptr);
+		}
+		st->stopping = st->streamMatched = false;
+		break;
+	}
+	UpdateRoomInfoUI(st);
+}
+
 static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	BiliState *st = g_st;
 
 	switch (msg) {
 	case WM_TIMER:
+		if (!st || hwnd != st->msgHwnd) return 0;
+		if (wp == TIMER_SYNC && st->mode == UiMode::Settings)
+			FetchRoomInfoAsync(st, true);
+		if (wp == TIMER_START && st->startRequested) {
+			KillTimer(hwnd, TIMER_START);
+			st->startRequested = false;
+			SyncDockButton(st);
+			if (!g_api.obs_frontend_streaming_active()) {
+				ShowSettingsDialog(false);
+				SetStatus(st, "OBS 尚未开始推流，请检查 OBS 状态或手动推流。");
+			}
+		}
+		if (wp == TIMER_STOP && st->pendingStop && !st->busy && !st->fetching) {
+			KillTimer(hwnd, TIMER_STOP);
+			st->pendingStop = false;
+			if (st->creds.linked_stop && st->room.live_status == 1 &&
+			    !g_api.obs_frontend_streaming_active() && MatchesService(st->rtmpAddr, st->rtmpCode))
+				StopLiveAsync(st);
+			else
+				SyncDockButton(st);
+		}
 		if (wp == TIMER_QR_POLL && st && st->mode == UiMode::LoginQr && !st->polling && !st->currentQrKey.empty()) {
 			st->polling = true;
 			std::string key = st->currentQrKey;
@@ -1086,17 +1239,29 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		std::unique_ptr<BiliRoomInfo> res((BiliRoomInfo *)lp);
 		if (!st || wp != st->generation) return 0;
 		st->fetching = false;
-		st->room = *res;
-		UpdateRoomInfoUI(st);
+		bool quiet = st->backgroundFetch && !st->pendingStartAfterRoomInfo;
 		if (res->ok) {
-			SetStatus(st, "直播间信息已就绪");
+			bool replaceTitle = !quiet || !st->room.ok || !st->editTitle ||
+				g_qt.GetLineEditText(st->editTitle) == st->room.title;
+			if (res->room_id != st->room.room_id || res->live_status != 1)
+				ClearStream(st);
+			st->room = *res;
+			UpdateRoomInfoUI(st, replaceTitle);
+			if (!quiet) SetStatus(st, "直播间信息已就绪");
 			if (st->pendingStartAfterRoomInfo) {
 				st->pendingStartAfterRoomInfo = false;
+				SyncDockButton(st);
 				if (res->live_status != 1 && res->room_id > 0) StartLiveAsync(st);
 			}
 		} else {
 			st->pendingStartAfterRoomInfo = false;
-			SetStatus(st, "获取直播间信息失败：" + res->error);
+			if (!st->room.ok) {
+				st->room = *res;
+				UpdateRoomInfoUI(st);
+			}
+			SyncDockButton(st);
+			if (!quiet || !st->room.ok) SetStatus(st, "获取直播间信息失败：" + res->error);
+			else if (st->lblRoomInfo) g_qt.SetLabelText(st->lblRoomInfo, "同步失败，保留上次状态");
 		}
 		return 0;
 	}
@@ -1161,7 +1326,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 			UpdateRoomInfoUI(st);
 
 			if (ApplyObsRtmpSettingsOnly(st->rtmpAddr, st->rtmpCode)) {
-				SetStatus(st, "B 站直播已开启，推流码已自动填入 OBS 设置，请点击 OBS「开始直播」推流。");
+				StartLinkedStream(st);
 			} else {
 				ShowSettingsDialog(false);
 				SetStatus(st, "B 站已开播，但 OBS 配置未应用。请确认已停止推流后手动填入。");
@@ -1201,6 +1366,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 		if (res->ok) {
 			st->room.live_status = 0;
+			ClearStream(st);
 			UpdateRoomInfoUI(st);
 			SetStatus(st, "B 站直播已停止。");
 			if (g_api.blog) g_api.blog(LOG_INFO, "[obs-bili-live] B站已停播 (room_id=%lld)", (long long)st->room.room_id);
@@ -1244,6 +1410,7 @@ static void EnsureMessagePumpCreated() {
 	}
 	g_st->msgHwnd = CreateWindowExW(0, cls, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_hInst, nullptr);
 
+	if (g_st->msgHwnd) SetTimer(g_st->msgHwnd, TIMER_SYNC, 30000, nullptr);
 	if (BiliApi::LoadCredentials(g_st->creds)) {
 		g_st->mode = UiMode::Settings;
 		FetchRoomInfoAsync(g_st);
@@ -1296,7 +1463,9 @@ static void InjectControlsDockButton() {
 
 static void on_frontend_event(int event, void *private_data) {
 	(void)private_data;
-	if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING) {
+	if (event >= OBS_FRONTEND_EVENT_STREAMING_STARTING && event <= OBS_FRONTEND_EVENT_STREAMING_STOPPED) {
+		if (g_st && g_st->msgHwnd) StreamEvent(g_st, event);
+	} else if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING) {
 		EnsureMessagePumpCreated();
 		InjectControlsDockButton();
 	} else if (event == OBS_FRONTEND_EVENT_EXIT) {

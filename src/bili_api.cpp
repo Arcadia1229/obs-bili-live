@@ -466,7 +466,9 @@ bool BiliApi::LoadCredentials(BiliCredentials &out) {
 		if (k == "SESSDATA") creds.sessdata = v;
 		else if (k == "bili_jct") creds.bili_jct = v;
 		else if (k == "DedeUserID") creds.dede_userid = v;
-		else if (k == "auto_start_obs_stream") creds.auto_start_obs_stream = (v != "0");
+		// Old builds wrote auto_start_obs_stream=1 without asking the user.
+		else if (k == "linked_start") creds.auto_start_obs_stream = (v == "1");
+		else if (k == "linked_stop") creds.linked_stop = (v == "1");
 	}
 	if (!creds.IsValid()) return false;
 	if (legacy && !SaveCredentials(creds)) {
@@ -481,8 +483,9 @@ bool BiliApi::SaveCredentials(const BiliCredentials &creds) {
 	auto path = Utf8ToWide(GetConfigPath());
 	if (path.empty() || !creds.IsValid()) return false;
 	std::string data = "SESSDATA=" + creds.sessdata + "\nbili_jct=" + creds.bili_jct +
-		"\nDedeUserID=" + creds.dede_userid + "\nauto_start_obs_stream=" +
-		(creds.auto_start_obs_stream ? "1\n" : "0\n");
+		"\nDedeUserID=" + creds.dede_userid + "\nlinked_start=" +
+		(creds.auto_start_obs_stream ? "1" : "0") + "\nlinked_stop=" +
+		(creds.linked_stop ? "1\n" : "0\n");
 	DATA_BLOB input{(DWORD)data.size(), (BYTE *)data.data()}, encrypted{};
 	if (!CryptProtectData(&input, nullptr, nullptr, nullptr, nullptr,
 		CRYPTPROTECT_UI_FORBIDDEN, &encrypted)) return false;
@@ -578,7 +581,16 @@ BiliRoomInfo BiliApi::GetRoomInfo(const BiliCredentials &creds) {
 	const auto &d = j["data"];
 	res.room_id = d["room_id"].i;
 	res.area_v2_id = d["area_v2_id"].i;
-	res.live_status = (int)d["live_status"].i;
+	const auto &status = d["live_status"];
+	if (status.type == JsonVal::Int && status.i >= 0 && status.i <= 2) {
+		res.live_status = (int)status.i;
+	} else if (status.type == JsonVal::String && status.s.size() == 1 &&
+	           status.s[0] >= '0' && status.s[0] <= '2') {
+		res.live_status = status.s[0] - '0';
+	} else {
+		res.error = "直播状态不可用";
+		return res;
+	}
 	res.title = d["title"].s;
 	res.area_v2_name = d["area_v2_name"].s;
 	res.area_v2_parent_name = d["area_v2_parent_name"].s;

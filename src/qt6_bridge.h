@@ -102,6 +102,8 @@ public:
 	void *(*QGroupBox_ctor)(void *self, const Qt6ArrayData *title, void *parent) = nullptr;
 	void *(*QLabel_ctor)(void *self, const Qt6ArrayData *text, void *parent, int flags) = nullptr;
 	void *(*QLineEdit_ctor)(void *self, void *parent) = nullptr;
+	void *(*QCheckBox_ctor)(void *self, const Qt6ArrayData *text, void *parent) = nullptr;
+	bool (*QAbstractButton_isChecked)(void *self) = nullptr;
 	void *(*QPushButton_ctor)(void *self, const Qt6ArrayData *text, void *parent) = nullptr;
 	void *(*QComboBox_ctor)(void *self, void *parent) = nullptr;
 	void *(*QListWidget_ctor)(void *self, void *parent) = nullptr;
@@ -200,6 +202,8 @@ public:
 		LOAD_W(QGroupBox_ctor, "??0QGroupBox@@QEAA@AEBVQString@@PEAVQWidget@@@Z");
 		LOAD_W(QLabel_ctor, "??0QLabel@@QEAA@AEBVQString@@PEAVQWidget@@V?$QFlags@W4WindowType@Qt@@@@@Z");
 		LOAD_W(QLineEdit_ctor, "??0QLineEdit@@QEAA@PEAVQWidget@@@Z");
+		LOAD_W(QCheckBox_ctor, "??0QCheckBox@@QEAA@AEBVQString@@PEAVQWidget@@@Z");
+		LOAD_W(QAbstractButton_isChecked, "?isChecked@QAbstractButton@@QEBA_NXZ");
 		LOAD_W(QPushButton_ctor, "??0QPushButton@@QEAA@AEBVQString@@PEAVQWidget@@@Z");
 		LOAD_W(QComboBox_ctor, "??0QComboBox@@QEAA@PEAVQWidget@@@Z");
 		LOAD_W(QListWidget_ctor, "??0QListWidget@@QEAA@PEAVQWidget@@@Z");
@@ -339,6 +343,16 @@ public:
 	void *CreateLineEdit(void *parent = nullptr) const {
 		void *m = AllocObj();
 		if (m) QLineEdit_ctor(m, parent);
+		return m;
+	}
+
+	void *CreateCheckBox(const char *utf8Text, void *parent = nullptr) const {
+		void *m = AllocObj();
+		if (!m) return nullptr;
+		Qt6ArrayData qstr = {nullptr, nullptr, 0};
+		QString_fromUtf8(&qstr, utf8Text, (int64_t)strlen(utf8Text));
+		QCheckBox_ctor(m, &qstr, parent);
+		QString_dtor(&qstr);
 		return m;
 	}
 

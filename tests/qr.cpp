@@ -20,6 +20,33 @@ int main(int argc, char **argv) {
 	EnsureQtDialogCreated(&state);
 	assert(state.dialog);
 	g_qt.QWidget_show(state.dialog);
+	assert(BiliApi::GetConfigPath() == "fixture.ini");
+	g_st = &state;
+	state.mode = UiMode::Settings;
+	state.creds = {"fake", "test", "42"};
+	UpdateViewMode(&state);
+	g_qt.QAbstractButton_click(state.linkStart);
+	assert(state.creds.auto_start_obs_stream && !state.creds.linked_stop);
+	g_qt.QAbstractButton_click(state.linkStop);
+	BiliCredentials stored;
+	assert(BiliApi::LoadCredentials(stored) && stored.auto_start_obs_stream && stored.linked_stop);
+	g_qt.QAbstractButton_click(state.linkStart);
+	assert(!state.creds.auto_start_obs_stream && state.creds.linked_stop);
+	assert(BiliApi::ClearCredentials());
+	g_api.obs_frontend_streaming_active = [] { return false; };
+	state.room.ok = true;
+	state.room.room_id = 42;
+	state.room.title = "old";
+	g_qt.SetLineEditText(state.editTitle, "draft");
+	state.backgroundFetch = true;
+	auto *updated = new BiliRoomInfo(state.room);
+	updated->live_status = 1;
+	updated->title = "remote";
+	MsgWndProc(nullptr, WM_BILI_ROOM_INFO_DONE, state.generation, (LPARAM)updated);
+	assert(state.room.live_status == 1 && g_qt.GetLineEditText(state.editTitle) == "draft");
+	MsgWndProc(nullptr, WM_BILI_ROOM_INFO_DONE, state.generation, (LPARAM)new BiliRoomInfo);
+	assert(state.room.live_status == 1 && state.room.ok);
+	puts("Independent controls, persistence, sync and draft preservation OK");
 	auto capture = [&](void *widget) {
 		int rect[] = {0, 0, -2, -2};
 		alignas(16) unsigned char pix[64]{}, img[64]{};
@@ -28,16 +55,26 @@ int main(int argc, char **argv) {
 		int w = width(img), h = height(img);
 		printf("%dx%d\n", w, h);
 		assert(w > 0 && h > 0);
-		if (widget == state.dialog) assert(h < 500);
+		if (widget == state.dialog) {
+			bool settings = state.mode == UiMode::Settings;
+			assert(w == (settings ? 520 : 380) && h == (settings ? 450 : 400));
+		}
 		auto *data = g_qt.QImage_bits(img);
 		std::vector<uint8_t> result(data, data + w*h*4);
 		g_qt.QImage_dtor(img);
 		g_qt.QPixmap_dtor(pix);
 		return result;
 	};
+	auto checkFixedSize = [&] {
+		g_qt.QWidget_resize(state.dialog, 300, 300);
+		capture(state.dialog);
+		g_qt.QWidget_resize(state.dialog, 900, 800);
+		capture(state.dialog);
+	};
 	for (auto mode : {UiMode::LoginQr, UiMode::FaceAuthQr}) {
 		state.mode = UiMode::Settings;
 		UpdateViewMode(&state);
+		checkFixedSize();
 		state.mode = mode;
 		UpdateViewMode(&state);
 		RenderQrToLabel(&state, "https://example.org/test-login");
@@ -45,7 +82,7 @@ int main(int argc, char **argv) {
 		capture(state.dialog);
 		auto before = capture(state.lblQrImage);
 		std::vector<uint8_t> churn(220 * 220 * 4, 17);
-		g_qt.QWidget_resize(state.dialog, 345, 375);
+		checkFixedSize();
 		assert(before == capture(state.lblQrImage));
 	}
 	state.tasks.Stop();

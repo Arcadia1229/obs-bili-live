@@ -8,7 +8,8 @@ struct BiliCredentials {
 	std::string sessdata;
 	std::string bili_jct;
 	std::string dede_userid;
-	bool auto_start_obs_stream = true;
+	bool auto_start_obs_stream = false;
+	bool linked_stop = false;
 
 	bool IsValid() const {
 		return !sessdata.empty() && !bili_jct.empty();
