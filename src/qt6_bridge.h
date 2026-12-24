@@ -137,6 +137,7 @@ public:
 	void (*QLineEdit_setPlaceholderText)(void *self, const Qt6ArrayData *text) = nullptr;
 
 	void (*QWidget_setEnabled)(void *self, bool enabled) = nullptr;
+	bool (*QWidget_isVisible)(const void *self) = nullptr;
 	void (*QWidget_setVisible)(void *self, bool visible) = nullptr;
 	void (*QWidget_show)(void *self) = nullptr;
 	void (*QWidget_hide)(void *self) = nullptr;
@@ -237,6 +238,7 @@ public:
 		LOAD_W(QLineEdit_setPlaceholderText, "?setPlaceholderText@QLineEdit@@QEAAXAEBVQString@@@Z");
 
 		LOAD_W(QWidget_setEnabled, "?setEnabled@QWidget@@QEAAX_N@Z");
+		LOAD_W(QWidget_isVisible, "?isVisible@QWidget@@QEBA_NXZ");
 		LOAD_W(QWidget_setVisible, "?setVisible@QWidget@@UEAAX_N@Z");
 		LOAD_W(QWidget_show, "?show@QWidget@@QEAAXXZ");
 		LOAD_W(QWidget_hide, "?hide@QWidget@@QEAAXXZ");
@@ -472,18 +474,19 @@ public:
 		return res;
 	}
 
-	bool SetLabelRgb32Image(void *lbl, const uint8_t *rgb32Pixels, int w, int h) const {
-		if (!loaded || !lbl || !rgb32Pixels || w <= 0 || h <= 0) return false;
+	template<class Paint>
+	bool SetLabelRgb32Image(void *lbl, int w, int h, Paint paint) const {
+		if (!loaded || !lbl || w <= 0 || h <= 0) return false;
 		alignas(16) uint8_t qimgBuf[64] = {0};
 		alignas(16) uint8_t qpixBuf[64] = {0};
-		// QPixmap can share QImage storage after the caller frees its scratch buffer.
+		// Paint directly into Qt-owned storage so repaints remain safe.
 		QImage_ctor(qimgBuf, w, h, QT_IMAGE_FORMAT_RGB32);
 		auto *owned = QImage_bits(qimgBuf);
 		if (!owned) {
 			QImage_dtor(qimgBuf);
 			return false;
 		}
-		std::memcpy(owned, rgb32Pixels, (size_t)w * h * 4);
+		paint(reinterpret_cast<uint32_t *>(owned));
 		QPixmap_fromImage(qpixBuf, qimgBuf, 0);
 		QLabel_setPixmap(lbl, qpixBuf);
 		QPixmap_dtor(qpixBuf);

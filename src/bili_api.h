@@ -86,6 +86,7 @@ struct BiliAreaListResult {
 
 class BiliApi {
 public:
+	static void CloseSession();
 	static std::string GetConfigPath();
 	static bool LoadCredentials(BiliCredentials &out);
 	static bool SaveCredentials(const BiliCredentials &creds);

@@ -12,9 +12,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
-#include <thread>
 #include <mutex>
-#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <vector>
@@ -184,28 +182,36 @@ enum class UiMode {
 
 class RequestQueue {
 	std::mutex mutex;
-	std::condition_variable ready;
 	std::deque<std::function<void()>> pending;
-	bool stopping = false;
-	std::thread worker{[this] {
-		std::unique_lock<std::mutex> lock(mutex);
-		for (;;) {
-			ready.wait(lock, [this] { return stopping || !pending.empty(); });
-			if (stopping) return;
-			auto task = std::move(pending.front());
-			pending.pop_front();
+	bool scheduled = false;
+
+	// A single drain callback preserves FIFO order without reserving an idle thread.
+	static void CALLBACK Drain(PTP_CALLBACK_INSTANCE, void *context, PTP_WORK) {
+		auto &queue = *static_cast<RequestQueue *>(context);
+		std::unique_lock<std::mutex> lock(queue.mutex);
+		while (!queue.pending.empty()) {
+			auto task = std::move(queue.pending.front());
+			queue.pending.pop_front();
 			lock.unlock();
 			task();
 			lock.lock();
 		}
-	}};
+		queue.scheduled = false;
+	}
+
+	PTP_WORK work = CreateThreadpoolWork(Drain, this, nullptr);
 
 public:
+	bool Ready() const { return work != nullptr; }
+
 	void Submit(std::function<void()> task) {
 		std::lock_guard<std::mutex> lock(mutex);
-		if (stopping) return;
+		if (!work) return;
 		pending.push_back(std::move(task));
-		ready.notify_one();
+		if (!scheduled) {
+			scheduled = true;
+			SubmitThreadpoolWork(work);
+		}
 	}
 
 	void CancelPending() {
@@ -214,13 +220,17 @@ public:
 	}
 
 	void Stop() {
+		PTP_WORK handle;
 		{
 			std::lock_guard<std::mutex> lock(mutex);
-			stopping = true;
+			handle = work;
+			work = nullptr;
 			pending.clear();
 		}
-		ready.notify_one();
-		if (worker.joinable()) worker.join();
+		if (handle) {
+			WaitForThreadpoolWorkCallbacks(handle, TRUE);
+			CloseThreadpoolWork(handle);
+		}
 	}
 
 	~RequestQueue() { Stop(); }
@@ -269,6 +279,7 @@ struct BiliState {
 	void *linkStart = nullptr;
 	void *linkStop = nullptr;
 	bool backgroundFetch = false;
+	bool syncFailed = false;
 	bool startRequested = false;
 	bool streamMatched = false;
 	bool stopping = false;
@@ -285,7 +296,8 @@ struct BiliState {
 	void *btnAreaCancel = nullptr;
 
 	std::vector<BiliParentArea> areaParents;
-	std::vector<BiliSubArea> displayedSubAreas;
+	// Non-owning rows into areaParents, cleared before replacing that cache.
+	std::vector<const BiliSubArea *> displayedSubAreas;
 	BiliSubArea pendingArea;
 	bool areaListLoaded = false;
 	bool areaListLoading = false;
@@ -367,28 +379,17 @@ static void RenderQrToLabel(BiliState *st, const std::string &text) {
 	int drawSize = modPx * qrSize;
 	int offset = (imgSize - drawSize) / 2;
 
-	// Format_RGB32 is 0xFFRRGGBB (B, G, R, FF in little-endian memory)
-	std::vector<uint8_t> pixels((size_t)imgSize * imgSize * 4, 0xFF);
-
-	for (int y = 0; y < qrSize; ++y) {
-		for (int x = 0; x < qrSize; ++x) {
-			if (qrcodegen_getModule(qrBuf, x, y)) {
-				int px0 = offset + x * modPx;
-				int py0 = offset + y * modPx;
-				for (int dy = 0; dy < modPx; ++dy) {
-					uint8_t *row = pixels.data() + ((size_t)(py0 + dy) * imgSize + px0) * 4;
-					for (int dx = 0; dx < modPx; ++dx) {
-						row[dx * 4 + 0] = 0x14;
-						row[dx * 4 + 1] = 0x14;
-						row[dx * 4 + 2] = 0x14;
-						row[dx * 4 + 3] = 0xFF;
-					}
-				}
+	st->hasQrImage = g_qt.SetLabelRgb32Image(st->lblQrImage, imgSize, imgSize, [&](uint32_t *pixels) {
+		std::fill_n(pixels, imgSize * imgSize, 0xFFFFFFFFu);
+		for (int y = 0; y < qrSize; ++y) {
+			for (int x = 0; x < qrSize; ++x) {
+				if (!qrcodegen_getModule(qrBuf, x, y)) continue;
+				auto *row = pixels + (offset + y * modPx) * imgSize + offset + x * modPx;
+				for (int dy = 0; dy < modPx; ++dy)
+					std::fill_n(row + dy * imgSize, modPx, 0xFF141414u);
 			}
 		}
-	}
-
-	st->hasQrImage = g_qt.SetLabelRgb32Image(st->lblQrImage, pixels.data(), imgSize, imgSize);
+	});
 }
 
 static void SyncOptions(BiliState *st) {
@@ -416,7 +417,12 @@ static void UpdateViewMode(BiliState *st) {
 	bool isLogin = (st->mode == UiMode::LoginQr);
 	bool isFace  = (st->mode == UiMode::FaceAuthQr);
 	bool isSet   = (st->mode == UiMode::Settings);
-	if (isSet) SyncOptions(st);
+	if (isSet) {
+		SyncOptions(st);
+		// QLabel otherwise retains its last pixmap throughout the live stream.
+		g_qt.SetLabelText(st->lblQrImage, "");
+		st->hasQrImage = false;
+	}
 
 	g_qt.QWidget_setVisible(st->qrContainer, isLogin || isFace);
 	g_qt.QWidget_setVisible(st->settingsContainer, isSet);
@@ -485,6 +491,13 @@ static void ResetRequests(BiliState *st) {
 	st->areaListLoading = st->pendingStartAfterRoomInfo = false;
 	st->currentQrKey.clear();
 	st->hasQrImage = false;
+}
+
+static void EndQrPolling(BiliState *st) {
+	ResetRequests(st);
+	g_qt.SetLabelText(st->lblQrImage, "");
+	// Close only on the same serialized queue as the WinHTTP requests.
+	st->tasks.Submit(BiliApi::CloseSession);
 }
 
 static void StartLoginQrAsync(BiliState *st) {
@@ -640,6 +653,7 @@ static void on_logout_clicked(void *ud) {
 		return;
 	}
 	if (st->areaDialog) g_qt.QWidget_hide(st->areaDialog);
+	KillTimer(st->msgHwnd, TIMER_SYNC);
 	st->creds = {};
 	st->streamMatched = st->stopping = st->startRequested = st->pendingStop = false;
 	KillTimer(st->msgHwnd, TIMER_START);
@@ -675,7 +689,7 @@ static void RefreshAreaSubList(BiliState *st) {
 				std::string combined = p.name + " · " + c.name;
 				if (ToLowerAscii(combined).find(query) != std::string::npos) {
 					int row = (int)st->displayedSubAreas.size();
-					st->displayedSubAreas.push_back(c);
+					st->displayedSubAreas.push_back(&c);
 					g_qt.ListWidgetInsertItem(st->listSubArea, row, combined.c_str());
 					if (c.id == st->room.area_v2_id) selectedRow = row;
 				}
@@ -687,7 +701,7 @@ static void RefreshAreaSubList(BiliState *st) {
 			const auto &p = st->areaParents[pIdx];
 			for (const auto &c : p.children) {
 				int row = (int)st->displayedSubAreas.size();
-				st->displayedSubAreas.push_back(c);
+				st->displayedSubAreas.push_back(&c);
 				g_qt.ListWidgetInsertItem(st->listSubArea, row, c.name.c_str());
 				if (c.id == st->room.area_v2_id) selectedRow = row;
 			}
@@ -738,7 +752,7 @@ static void ConfirmSelectedArea(BiliState *st) {
 		return;
 	}
 
-	st->pendingArea = st->displayedSubAreas[row];
+	st->pendingArea = *st->displayedSubAreas[row];
 	if (st->areaDialog) g_qt.QWidget_hide(st->areaDialog);
 
 	st->busy = true;
@@ -876,7 +890,7 @@ static void on_apply_obs_clicked(void *ud) {
 
 static void on_close_clicked(void *ud) {
 	auto *st = static_cast<BiliState *>(ud);
-	if (st->mode == UiMode::LoginQr) ResetRequests(st);
+	if (st->mode == UiMode::LoginQr) EndQrPolling(st);
 	if (st->dialog) g_qt.QWidget_hide(st->dialog);
 }
 
@@ -1102,6 +1116,12 @@ static void ShowSettingsDialog(bool refreshInfo) {
 // Hidden Message-Only Window (thread-safe dispatch to Qt main thread)
 // ============================================================================
 
+static bool SameRoom(const BiliRoomInfo &a, const BiliRoomInfo &b) {
+	return a.ok && b.ok && a.room_id == b.room_id && a.live_status == b.live_status &&
+	       a.area_v2_id == b.area_v2_id && a.title == b.title &&
+	       a.area_v2_name == b.area_v2_name && a.area_v2_parent_name == b.area_v2_parent_name;
+}
+
 static void ClearStream(BiliState *st) {
 	st->rtmpAddr.clear();
 	st->rtmpCode.clear();
@@ -1184,6 +1204,10 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 				SyncDockButton(st);
 		}
 		if (wp == TIMER_QR_POLL && st && st->mode == UiMode::LoginQr && !st->polling && !st->currentQrKey.empty()) {
+			if (!st->dialog || !g_qt.QWidget_isVisible(st->dialog)) {
+				EndQrPolling(st);
+				return 0;
+			}
 			st->polling = true;
 			std::string key = st->currentQrKey;
 			st->tasks.Submit([generation = st->generation, hwnd, key]() {
@@ -1197,6 +1221,10 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		std::unique_ptr<BiliQrLoginSession> res((BiliQrLoginSession *)lp);
 		if (!st || wp != st->generation || st->mode != UiMode::LoginQr) return 0;
 		st->qrLoading = false;
+		if (!st->dialog || !g_qt.QWidget_isVisible(st->dialog)) {
+			EndQrPolling(st);
+			return 0;
+		}
 		if (!res->ok) {
 			SetStatus(st, "获取二维码失败：" + res->error);
 			return 0;
@@ -1217,9 +1245,14 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		std::unique_ptr<BiliQrPollResult> res((BiliQrPollResult *)lp);
 		if (!st || wp != st->generation || st->mode != UiMode::LoginQr) return 0;
 		st->polling = false;
+		if (!st->dialog || !g_qt.QWidget_isVisible(st->dialog)) {
+			EndQrPolling(st);
+			return 0;
+		}
 		if (res->code == 0 && res->creds.IsValid()) {
 			ResetRequests(st);
 			st->creds = res->creds;
+			SetTimer(hwnd, TIMER_SYNC, 30000, nullptr);
 			if (!BiliApi::SaveCredentials(st->creds))
 				MessageBoxW(hwnd, L"无法保存登录凭证，下次启动需要重新扫码。", L"B站直播", MB_ICONWARNING);
 			st->mode = UiMode::Settings;
@@ -1229,7 +1262,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		} else if (res->code == 86090) {
 			SetStatus(st, "已扫码，请在手机上点击确认登录...");
 		} else if (res->code == 86038) {
-			ResetRequests(st);
+			EndQrPolling(st);
 			SetStatus(st, "二维码已过期，请点击「刷新二维码」");
 		}
 		return 0;
@@ -1241,20 +1274,23 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		st->fetching = false;
 		bool quiet = st->backgroundFetch && !st->pendingStartAfterRoomInfo;
 		if (res->ok) {
+			if (quiet && !st->syncFailed && SameRoom(st->room, *res)) return 0;
+			st->syncFailed = false;
 			bool replaceTitle = !quiet || !st->room.ok || !st->editTitle ||
 				g_qt.GetLineEditText(st->editTitle) == st->room.title;
 			if (res->room_id != st->room.room_id || res->live_status != 1)
 				ClearStream(st);
-			st->room = *res;
+			st->room = std::move(*res);
 			UpdateRoomInfoUI(st, replaceTitle);
 			if (!quiet) SetStatus(st, "直播间信息已就绪");
 			if (st->pendingStartAfterRoomInfo) {
 				st->pendingStartAfterRoomInfo = false;
 				SyncDockButton(st);
-				if (res->live_status != 1 && res->room_id > 0) StartLiveAsync(st);
+				if (st->room.live_status != 1 && st->room.room_id > 0) StartLiveAsync(st);
 			}
 		} else {
 			st->pendingStartAfterRoomInfo = false;
+			st->syncFailed = true;
 			if (!st->room.ok) {
 				st->room = *res;
 				UpdateRoomInfoUI(st);
@@ -1281,6 +1317,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		if (!st || wp != st->generation) return 0;
 		st->areaListLoading = false;
 		if (res->ok) {
+			st->displayedSubAreas.clear();
 			st->areaParents = std::move(res->parents);
 			st->areaListLoaded = true;
 			PopulateAreaPickerDialog(st);
@@ -1384,6 +1421,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 static void ShutdownRequests(BiliState *st) {
 	ResetRequests(st);
 	st->tasks.Stop();
+	BiliApi::CloseSession();
 	if (!st->msgHwnd) return;
 	// Release posted payloads through the stale-generation branches.
 	MSG msg;
@@ -1395,6 +1433,12 @@ static void ShutdownRequests(BiliState *st) {
 
 static void EnsureMessagePumpCreated() {
 	if (!g_st) g_st = new BiliState();
+	if (!g_st->tasks.Ready()) {
+		g_api.blog(LOG_ERROR, "[obs-bili-live] 无法初始化网络任务队列");
+		delete g_st;
+		g_st = nullptr;
+		return;
+	}
 	if (g_st->msgHwnd && IsWindow(g_st->msgHwnd)) return;
 
 	static bool registered = false;
@@ -1410,8 +1454,8 @@ static void EnsureMessagePumpCreated() {
 	}
 	g_st->msgHwnd = CreateWindowExW(0, cls, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_hInst, nullptr);
 
-	if (g_st->msgHwnd) SetTimer(g_st->msgHwnd, TIMER_SYNC, 30000, nullptr);
 	if (BiliApi::LoadCredentials(g_st->creds)) {
+		if (g_st->msgHwnd) SetTimer(g_st->msgHwnd, TIMER_SYNC, 30000, nullptr);
 		g_st->mode = UiMode::Settings;
 		FetchRoomInfoAsync(g_st);
 	} else {

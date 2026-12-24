@@ -3,6 +3,7 @@
 #include <cassert>
 #include <fstream>
 #include <future>
+#include <atomic>
 int main() {
 	assert(BiliApi::GetConfigPath() == "fixture.ini");
 	assert(BiliApi::ClearCredentials());
@@ -23,6 +24,14 @@ int main() {
 	puts("DPAPI migration, round trip, corruption and deletion OK");
 	BiliState state;
 	g_st=&state;
+	std::atomic<int> next{0};
+	std::promise<void> drained;
+	for (int i = 0; i < 5000; ++i)
+		state.tasks.Submit([&, i] { assert(next.fetch_add(1) == i); });
+	state.tasks.Submit([&] { drained.set_value(); });
+	assert(drained.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+	assert(next == 5000);
+	puts("5000 queued tasks in order OK");
 	std::promise<void> entered, release;
 	state.tasks.Submit([&]{entered.set_value();release.get_future().wait();});
 	entered.get_future().wait();

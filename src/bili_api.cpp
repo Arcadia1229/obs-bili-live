@@ -80,32 +80,37 @@ struct HttpResponse {
 	std::string error;
 };
 
+// Accessed by the serialized request queue. Shutdown waits for its last callback.
+HINTERNET session = nullptr;
+
 HttpResponse HttpRequest(
 	const std::wstring &method,
 	const std::wstring &host,
 	const std::wstring &path,
 	const std::string &cookie,
 	const std::string &post_body = "",
-	const std::wstring &content_type = L"")
+	const std::wstring &content_type = L"",
+	bool collectCookies = false)
 {
 	HttpResponse res;
 
-	HINTERNET hSession = WinHttpOpen(
-		L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-		WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-		WINHTTP_NO_PROXY_NAME,
-		WINHTTP_NO_PROXY_BYPASS,
-		0);
-	if (!hSession) {
-		res.error = "WinHttpOpen 失败";
-		return res;
+	if (!session) {
+		session = WinHttpOpen(
+			L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+			WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+			WINHTTP_NO_PROXY_NAME,
+			WINHTTP_NO_PROXY_BYPASS,
+			0);
+		if (!session) {
+			res.error = "WinHttpOpen 失败";
+			return res;
+		}
+
+		WinHttpSetTimeouts(session, 8000, 8000, 10000, 15000);
 	}
 
-	WinHttpSetTimeouts(hSession, 8000, 8000, 10000, 15000);
-
-	HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+	HINTERNET hConnect = WinHttpConnect(session, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
 	if (!hConnect) {
-		WinHttpCloseHandle(hSession);
 		res.error = "无法连接到 B 站服务器";
 		return res;
 	}
@@ -116,14 +121,18 @@ HttpResponse HttpRequest(
 		WINHTTP_FLAG_SECURE);
 	if (!hRequest) {
 		WinHttpCloseHandle(hConnect);
-		WinHttpCloseHandle(hSession);
 		res.error = "WinHttpOpenRequest 失败";
 		return res;
 	}
 
 	// Disable automatic cookie handling so we control Cookie & Set-Cookie cleanly
 	DWORD flags = WINHTTP_DISABLE_COOKIES;
-	WinHttpSetOption(hRequest, WINHTTP_OPTION_DISABLE_FEATURE, &flags, sizeof(flags));
+	if (!WinHttpSetOption(hRequest, WINHTTP_OPTION_DISABLE_FEATURE, &flags, sizeof(flags))) {
+		WinHttpCloseHandle(hRequest);
+		WinHttpCloseHandle(hConnect);
+		res.error = "无法禁用自动 Cookie";
+		return res;
+	}
 
 	std::wstring headers = L"Referer: https://link.bilibili.com/\r\nOrigin: https://link.bilibili.com\r\n";
 	if (!cookie.empty()) {
@@ -145,7 +154,6 @@ HttpResponse HttpRequest(
 		res.error = "网络请求失败 (错误码: " + std::to_string(GetLastError()) + ")";
 		WinHttpCloseHandle(hRequest);
 		WinHttpCloseHandle(hConnect);
-		WinHttpCloseHandle(hSession);
 		return res;
 	}
 
@@ -153,9 +161,9 @@ HttpResponse HttpRequest(
 	WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
 		WINHTTP_HEADER_NAME_BY_INDEX, &res.status, &statusSize, WINHTTP_NO_HEADER_INDEX);
 
-	// Collect all Set-Cookie headers
+	// Only the QR login endpoint consumes response cookies.
 	DWORD cookieIdx = 0;
-	while (true) {
+	while (collectCookies) {
 		DWORD len = 0;
 		WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_SET_COOKIE, WINHTTP_HEADER_NAME_BY_INDEX, nullptr, &len, &cookieIdx);
 		if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || len == 0) break;
@@ -168,20 +176,22 @@ HttpResponse HttpRequest(
 		}
 	}
 
-	// Read response body
+	// A fixed buffer avoids querying, allocating and zeroing a string per chunk.
+	char buffer[16384];
+	DWORD readBytes = 0;
 	while (true) {
-		DWORD avail = 0;
-		if (!WinHttpQueryDataAvailable(hRequest, &avail) || avail == 0) break;
-		std::string chunk(avail, '\0');
-		DWORD readBytes = 0;
-		if (!WinHttpReadData(hRequest, &chunk[0], avail, &readBytes) || readBytes == 0) break;
-		res.body.append(chunk.data(), readBytes);
+		if (!WinHttpReadData(hRequest, buffer, sizeof(buffer), &readBytes)) {
+			res.error = "读取响应失败";
+			break;
+		}
+		if (!readBytes) break;
+		res.body.append(buffer, readBytes);
 	}
 
 	WinHttpCloseHandle(hRequest);
 	WinHttpCloseHandle(hConnect);
-	WinHttpCloseHandle(hSession);
 
+	if (!res.error.empty()) return res;
 	res.ok = (res.status >= 200 && res.status < 300);
 	if (!res.ok) {
 		res.error = "HTTP 错误 " + std::to_string(res.status);
@@ -421,6 +431,11 @@ bool BuildSignedBody(const BiliCredentials &creds, std::map<std::string, std::st
 // BiliApi public methods
 // ============================================================================
 
+void BiliApi::CloseSession() {
+	if (session) WinHttpCloseHandle(session);
+	session = nullptr;
+}
+
 std::string BiliApi::GetConfigPath() {
 	wchar_t appData[MAX_PATH] = {0};
 	if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appData))) {
@@ -533,7 +548,7 @@ BiliQrLoginSession BiliApi::GenerateLoginQr() {
 BiliQrPollResult BiliApi::PollLoginQr(const std::string &qrcode_key) {
 	BiliQrPollResult res;
 	std::wstring path = L"/x/passport-login/web/qrcode/poll?qrcode_key=" + Utf8ToWide(UrlEncode(qrcode_key));
-	HttpResponse http = HttpRequest(L"GET", L"passport.bilibili.com", path, "");
+	HttpResponse http = HttpRequest(L"GET", L"passport.bilibili.com", path, "", "", L"", true);
 	if (!http.ok) {
 		res.message = http.error;
 		return res;

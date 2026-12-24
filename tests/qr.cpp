@@ -1,6 +1,22 @@
 #include "plugin_main.cpp"
 #undef NDEBUG
 #include <cassert>
+#include <tlhelp32.h>
+
+static int ProcessThreads() {
+	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+	assert(snapshot != INVALID_HANDLE_VALUE);
+	THREADENTRY32 entry{};
+	entry.dwSize = sizeof(entry);
+	int count = 0;
+	if (Thread32First(snapshot, &entry)) {
+		do {
+			if (entry.th32OwnerProcessID == GetCurrentProcessId()) ++count;
+		} while (Thread32Next(snapshot, &entry));
+	}
+	CloseHandle(snapshot);
+	return count;
+}
 
 // Run with the OBS Qt runtime and its minimal platform plugin, without a live account.
 int main(int argc, char **argv) {
@@ -16,7 +32,9 @@ int main(int argc, char **argv) {
 	alignas(16) unsigned char app[1024]{};
 	init(app, argc, argv, 0x060000);
 	g_api.obs_frontend_get_main_window = []() -> void * { return nullptr; };
+	int beforeThreads = ProcessThreads();
 	BiliState state;
+	printf("Additional threads before first request: %d\n", ProcessThreads() - beforeThreads);
 	EnsureQtDialogCreated(&state);
 	assert(state.dialog);
 	g_qt.QWidget_show(state.dialog);
@@ -45,8 +63,23 @@ int main(int argc, char **argv) {
 	MsgWndProc(nullptr, WM_BILI_ROOM_INFO_DONE, state.generation, (LPARAM)updated);
 	assert(state.room.live_status == 1 && g_qt.GetLineEditText(state.editTitle) == "draft");
 	MsgWndProc(nullptr, WM_BILI_ROOM_INFO_DONE, state.generation, (LPARAM)new BiliRoomInfo);
-	assert(state.room.live_status == 1 && state.room.ok);
+	assert(state.room.live_status == 1 && state.room.ok && state.syncFailed);
+	MsgWndProc(nullptr, WM_BILI_ROOM_INFO_DONE, state.generation, (LPARAM)new BiliRoomInfo(state.room));
+	assert(!state.syncFailed && g_qt.GetLineEditText(state.editTitle) == "draft");
 	puts("Independent controls, persistence, sync and draft preservation OK");
+	if (getenv("BILI_BENCH")) {
+		LARGE_INTEGER freq, begin, end;
+		QueryPerformanceFrequency(&freq);
+		for (int round = 0; round < 3; ++round) {
+			QueryPerformanceCounter(&begin);
+			for (int i = 0; i < 10000; ++i)
+				MsgWndProc(nullptr, WM_BILI_ROOM_INFO_DONE, state.generation,
+				           (LPARAM)new BiliRoomInfo(state.room));
+			QueryPerformanceCounter(&end);
+			printf("10000 unchanged sync results: %.2f ms\n",
+			       1000.0 * (end.QuadPart - begin.QuadPart) / freq.QuadPart);
+		}
+	}
 	auto capture = [&](void *widget) {
 		int rect[] = {0, 0, -2, -2};
 		alignas(16) unsigned char pix[64]{}, img[64]{};
@@ -85,6 +118,12 @@ int main(int argc, char **argv) {
 		checkFixedSize();
 		assert(before == capture(state.lblQrImage));
 	}
+	state.mode = UiMode::LoginQr;
+	state.currentQrKey = "hidden";
+	g_qt.QWidget_hide(state.dialog);
+	MsgWndProc(nullptr, WM_TIMER, TIMER_QR_POLL, 0);
+	assert(state.currentQrKey.empty() && !state.polling && !state.hasQrImage);
+	puts("Hidden QR polling stopped OK");
 	state.tasks.Stop();
 	puts("QR repaint OK");
 }
