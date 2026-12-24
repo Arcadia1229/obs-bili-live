@@ -216,6 +216,7 @@ struct BiliState {
 
 	// Native OBS-styled Qt6 QDialog & child widgets
 	void *dialog = nullptr;
+	void *rootLayout = nullptr;
 	void *qrContainer = nullptr;
 	void *settingsContainer = nullptr;
 
@@ -317,7 +318,7 @@ static void RenderQrToLabel(BiliState *st, const std::string &text) {
 
 	int qrSize = qrcodegen_getSize(qrBuf);
 	const int imgSize = 220;
-	const int quiet = 3;
+	const int quiet = 4;
 	int totalModules = qrSize + quiet * 2;
 	int modPx = imgSize / totalModules;
 	if (modPx < 1) modPx = 1;
@@ -345,8 +346,7 @@ static void RenderQrToLabel(BiliState *st, const std::string &text) {
 		}
 	}
 
-	g_qt.SetLabelRgb32Image(st->lblQrImage, pixels.data(), imgSize, imgSize);
-	st->hasQrImage = true;
+	st->hasQrImage = g_qt.SetLabelRgb32Image(st->lblQrImage, pixels.data(), imgSize, imgSize);
 }
 
 static void UpdateViewMode(BiliState *st) {
@@ -365,8 +365,13 @@ static void UpdateViewMode(BiliState *st) {
 	if (isLogin) {
 		g_qt.SetLabelText(st->lblQrTitle, "请使用手机 B 站 APP 扫码登录");
 	} else if (isFace) {
-		g_qt.SetLabelText(st->lblQrTitle, "请使用手机 B 站 APP 扫码完成人脸识别，完成后点击下方按钮");
+		g_qt.SetLabelText(st->lblQrTitle, "请使用手机 B 站 APP 扫码完成人脸识别");
 	}
+
+	// Recalculate minimums after hiding the other page, before resizing.
+	g_qt.QWidget_setMinimumWidth(st->dialog, isSet ? 480 : 340);
+	g_qt.QLayout_activate(st->rootLayout);
+	g_qt.QWidget_resize(st->dialog, isSet ? 520 : 380, isSet ? 450 : 400);
 }
 
 static std::string FormatAreaDisplay(const BiliRoomInfo &room) {
@@ -424,6 +429,7 @@ static void StartLoginQrAsync(BiliState *st) {
 	ResetRequests(st);
 	st->qrLoading = true;
 	st->mode = UiMode::LoginQr;
+	g_qt.SetLabelText(st->lblQrImage, "二维码加载中...");
 	UpdateViewMode(st);
 	SetStatus(st, "正在获取 B 站登录二维码...");
 
@@ -811,10 +817,9 @@ static void EnsureQtDialogCreated(BiliState *st) {
 	if (!dlg) return;
 
 	g_qt.SetWindowTitle(dlg, "B站直播设置");
-	g_qt.QWidget_resize(dlg, 520, 450);
-	g_qt.QWidget_setMinimumWidth(dlg, 480);
 
 	void *rootLay = g_qt.CreateVBoxLayout(dlg);
+	st->rootLayout = rootLay;
 	g_qt.QLayout_setContentsMargins(rootLay, 16, 16, 16, 14);
 	g_qt.QBoxLayout_setSpacing(rootLay, 12);
 
@@ -823,8 +828,8 @@ static void EnsureQtDialogCreated(BiliState *st) {
 	// ------------------------------------------------------------------------
 	st->qrContainer = g_qt.CreateWidget(dlg);
 	void *qrLay = g_qt.CreateVBoxLayout(st->qrContainer);
-	g_qt.QLayout_setContentsMargins(qrLay, 0, 8, 0, 8);
-	g_qt.QBoxLayout_setSpacing(qrLay, 14);
+	g_qt.QLayout_setContentsMargins(qrLay, 0, 0, 0, 0);
+	g_qt.QBoxLayout_setSpacing(qrLay, 10);
 
 	st->lblQrTitle = g_qt.CreateLabel("请使用手机 B 站 APP 扫码登录", st->qrContainer);
 	g_qt.QLabel_setAlignment(st->lblQrTitle, QT_ALIGN_CENTER);
@@ -858,7 +863,7 @@ static void EnsureQtDialogCreated(BiliState *st) {
 
 	g_qt.QBoxLayout_addStretch(qrBtnRow, 1);
 	g_qt.QBoxLayout_addLayout(qrLay, qrBtnRow, 0);
-	g_qt.QBoxLayout_addWidget(rootLay, st->qrContainer, 1, 0);
+	g_qt.QBoxLayout_addWidget(rootLay, st->qrContainer, 1, QT_ALIGN_VCENTER);
 
 	// ------------------------------------------------------------------------
 	// 2. Settings View Container (Native OBS QGroupBox cards)
@@ -1045,7 +1050,12 @@ static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		}
 		st->currentQrKey = res->qrcode_key;
 		RenderQrToLabel(st, res->url);
-		SetStatus(st, "请打开手机 B 站 APP 扫描上方二维码...");
+		if (!st->hasQrImage) {
+			st->currentQrKey.clear();
+			SetStatus(st, "二维码生成失败，请点击刷新");
+			return 0;
+		}
+		SetStatus(st, "等待扫码…");
 		SetTimer(hwnd, TIMER_QR_POLL, 2000, nullptr);
 		return 0;
 	}

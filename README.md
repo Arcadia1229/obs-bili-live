@@ -42,6 +42,12 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 - OBS 正在推流时，插件会阻止开播和写入新推流配置。退出 OBS 时会等待当前网络操作结束，慢网下可能延迟退出。
 - 在仓库根目录运行 `.\tests\run.ps1`，使用 `build` 下的临时配置验证凭证迁移和异步请求管理。可通过 `-ZigPath` 指定编译器路径。
 
+传入 OBS 的 Qt 运行库目录可额外验证登录和人脸认证窗口缩放前后的二维码像素一致性。测试使用 Qt 的 minimal 平台，无需登录。
+
+```powershell
+.\tests\run.ps1 -ObsBin "C:\OBS Studio\bin\64bit"
+```
+
 ## 致谢
 
 - B 站 `pc_link` 签名与开播流程参考自 [Ganlv 的 Bilibili 开播油猴脚本](https://greasyfork.org/scripts/575432)。

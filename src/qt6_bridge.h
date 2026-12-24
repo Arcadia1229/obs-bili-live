@@ -90,7 +90,8 @@ public:
 	void (*QMetaObject_Connection_dtor)(Qt6Connection *self) = nullptr;
 
 	// Qt6Gui
-	void *(*QImage_ctor)(void *self, const uint8_t *data, int w, int h, int64_t bytesPerLine, int format, void *cleanupFn, void *cleanupInfo) = nullptr;
+	void *(*QImage_ctor)(void *self, int w, int h, int format) = nullptr;
+	uint8_t *(*QImage_bits)(void *self) = nullptr;
 	void (*QImage_dtor)(void *self) = nullptr;
 	void (*QPixmap_fromImage)(void *retPixmap, const void *qimage, int flags) = nullptr;
 	void (*QPixmap_dtor)(void *self) = nullptr;
@@ -152,6 +153,7 @@ public:
 	void (*QBoxLayout_addLayout)(void *self, void *layout, int stretch) = nullptr;
 	void (*QBoxLayout_addStretch)(void *self, int stretch) = nullptr;
 	void (*QBoxLayout_setSpacing)(void *self, int spacing) = nullptr;
+	bool (*QLayout_activate)(void *self) = nullptr;
 	void (*QLayout_setContentsMargins)(void *self, int l, int t, int r, int b) = nullptr;
 
 	void *sym_staticMetaObject = nullptr;
@@ -187,7 +189,8 @@ public:
 		LOAD_C(QMetaObject_connectImpl, "?connectImpl@QMetaObject@@CA?AVConnection@1@PEBVQObject@@AEBVQMetaMethod@@0PEAPEAXPEAVQSlotObjectBase@QtPrivate@@W4ConnectionType@Qt@@@Z");
 		LOAD_C(QMetaObject_Connection_dtor, "??1Connection@QMetaObject@@QEAA@XZ");
 
-		LOAD_G(QImage_ctor, "??0QImage@@QEAA@PEBEHH_JW4Format@0@P6AXPEAX@Z3@Z");
+		LOAD_G(QImage_ctor, "??0QImage@@QEAA@HHW4Format@0@@Z");
+		LOAD_G(QImage_bits, "?bits@QImage@@QEAAPEAEXZ");
 		LOAD_G(QImage_dtor, "??1QImage@@UEAA@XZ");
 		LOAD_G(QPixmap_fromImage, "?fromImage@QPixmap@@SA?AV1@AEBVQImage@@V?$QFlags@W4ImageConversionFlag@Qt@@@@@Z");
 		LOAD_G(QPixmap_dtor, "??1QPixmap@@UEAA@XZ");
@@ -248,6 +251,7 @@ public:
 		LOAD_W(QBoxLayout_addLayout, "?addLayout@QBoxLayout@@QEAAXPEAVQLayout@@H@Z");
 		LOAD_W(QBoxLayout_addStretch, "?addStretch@QBoxLayout@@QEAAXH@Z");
 		LOAD_W(QBoxLayout_setSpacing, "?setSpacing@QBoxLayout@@UEAAXH@Z");
+		LOAD_W(QLayout_activate, "?activate@QLayout@@QEAA_NXZ");
 		LOAD_W(QLayout_setContentsMargins, "?setContentsMargins@QLayout@@QEAAXHHHH@Z");
 
 		sym_staticMetaObject = (void *)GetProcAddress(hWidg, "?staticMetaObject@QAbstractButton@@2UQMetaObject@@B");
@@ -454,15 +458,23 @@ public:
 		return res;
 	}
 
-	void SetLabelRgb32Image(void *lbl, const uint8_t *rgb32Pixels, int w, int h) const {
-		if (!loaded || !lbl || !rgb32Pixels || w <= 0 || h <= 0) return;
+	bool SetLabelRgb32Image(void *lbl, const uint8_t *rgb32Pixels, int w, int h) const {
+		if (!loaded || !lbl || !rgb32Pixels || w <= 0 || h <= 0) return false;
 		alignas(16) uint8_t qimgBuf[64] = {0};
 		alignas(16) uint8_t qpixBuf[64] = {0};
-		QImage_ctor(qimgBuf, rgb32Pixels, w, h, (int64_t)w * 4, QT_IMAGE_FORMAT_RGB32, nullptr, nullptr);
+		// QPixmap can share QImage storage after the caller frees its scratch buffer.
+		QImage_ctor(qimgBuf, w, h, QT_IMAGE_FORMAT_RGB32);
+		auto *owned = QImage_bits(qimgBuf);
+		if (!owned) {
+			QImage_dtor(qimgBuf);
+			return false;
+		}
+		std::memcpy(owned, rgb32Pixels, (size_t)w * h * 4);
 		QPixmap_fromImage(qpixBuf, qimgBuf, 0);
 		QLabel_setPixmap(lbl, qpixBuf);
 		QPixmap_dtor(qpixBuf);
 		QImage_dtor(qimgBuf);
+		return true;
 	}
 
 	bool ConnectSignal(void *sender, void *metaObj, const char *sigName, void (*cb)(void *), void *userData) const {
